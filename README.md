@@ -18,7 +18,7 @@ There are no packages to install, and you don't need Visual Studio.
 Download or clone the repository, then double-click `RunCaterpillars.bat`. The script:
 
 1. Closes any copy of `CaterpillarOverlay.exe` that is already running and deletes the old build.
-2. Compiles `CaterpillarOverlay.cs` into `CaterpillarOverlay.exe` in the same folder, with `Caterpillar.ico` as its icon.
+2. Compiles `CaterpillarOverlay.cs` into `CaterpillarOverlay.exe` in the same folder. It builds twice: the icon is stored in the code, so the first build writes it to a temporary file for the second one to use.
 3. Starts it. If the build fails, the window stays open with the compiler error.
 
 Once it is built, you can also start `CaterpillarOverlay.exe` directly.
@@ -91,7 +91,7 @@ Each custom caterpillar gets a button in the menu. Click the button to remove it
 
 ## How the code works
 
-Everything is in one C# file, `CaterpillarOverlay.cs`, using WPF for the overlay and Windows Forms for the tray icon and screen colour picker. All the artwork in the app is drawn in code. The only image file is `Caterpillar.ico`, the icon of the `.exe`.
+Everything is in one C# file, `CaterpillarOverlay.cs`, using WPF for the overlay and Windows Forms for the tray icon and screen colour picker. All the artwork in the app is drawn in code, and the icon of the `.exe` is stored in the code as text, so there are no image files.
 
 | Part | What it does |
 | --- | --- |
@@ -102,12 +102,13 @@ Everything is in one C# file, `CaterpillarOverlay.cs`, using WPF for the overlay
 | `ColorWheelControl`, `ScreenColorPicker`, `GlowArt`, `MiniCaterpillarPreview`, `CustomCaterpillarDialog` | The caterpillar designer |
 | `MainWindow` | The overlay, menu, tray icon, mouse handling, simulation and drawing |
 | `Program` | Entry point |
+| `ExeIcon` | The icon of the `.exe`, as base64 |
 
 `PlatformScanner` uses two background threads. A fast one tracks window positions, so caterpillars stay on a window while you drag it. A slower one uses UI Automation and child windows to find controls inside the frontmost windows, plus the taskbar and desktop icons. If it finds fewer than four surfaces, it adds three invisible ledges so there is still somewhere to walk.
 
 On each rendered frame, `MainWindow` takes the latest surfaces, updates the food, caterpillars and particles, and redraws. Everything that moves has a small layer of its own, so Windows only repaints the parts of the screen that changed. Each caterpillar is always in one of nine states: `walk`, `idle`, `jump`, `eat`, `drink`, `sleep`, `cry`, `drag` or `float`. Its traits adjust how it behaves in them.
 
-The app reads window positions and control outlines only to find surfaces, and looks at the pixels on your screen to check which of those edges can really be seen, and while you are using **Pick from screen**. The pixels are never kept or sent anywhere. It has no networking code and writes no files.
+The app reads window positions and control outlines only to find surfaces, and looks at the pixels on your screen to check which of those edges can really be seen, and while you are using **Pick from screen**. The pixels are never kept or sent anywhere. It has no networking code and writes no files, apart from the temporary icon file while it is being built.
 
 ## License
 
