@@ -221,7 +221,7 @@ namespace CaterpillarOverlay
             BorderPen.StartLineCap = PenLineCap.Round;
             BorderPen.EndLineCap = PenLineCap.Round;
             BorderPen.Freeze();
-            if (Has(TraitFlags.Glow)) Glow = new GlowArt(preset.BodyColor);
+            if (Has(TraitFlags.Glow)) Glow = new GlowArt(preset.BodyColor, MainWindow.BodyShape);
 
             Legs = new LegState[11];
             for (int i = 0; i < 11; i++)
@@ -2135,37 +2135,80 @@ namespace CaterpillarOverlay
         public const double CenterY = -21;
         public const double Reach = 68;      // how far the light gets from the centre
         private const double Spread = 27;    // how far it gets from the edge of the body
-        private const int Layers = 18;
 
-        private readonly Pen[] _layers = new Pen[Layers];   // widest first, each adding a little more light
+        // The halo is one picture, worked out pixel by pixel. Building it from many faint layers instead goes
+        // wrong on Windows: each layer is rounded to whole colour steps, and the errors add up to a different hue.
+        private static readonly Rect Area = new Rect(-68, -70, 136, 96);
+        private const int PixelsPerUnit = 2;
+        private static double[] _strength;   // 0 to 1 for each pixel, the same for every caterpillar
 
-        public GlowArt(Color body)
+        private readonly BitmapSource _halo;
+
+        public GlowArt(Color body, Geometry shape)
         {
+            if (_strength == null) _strength = MeasureStrength(shape);
             Color c = LightFrom(body);
-            double before = 0;
-            for (int i = 0; i < Layers; i++)
+            byte[] px = new byte[_strength.Length * 4];
+            for (int i = 0; i < _strength.Length; i++)
             {
-                double near = (i + 1.0) / Layers;            // 0 at the outer edge of the light, 1 at the body
-                double strength = 0.75 * near * near;
-                double add = 1 - (1 - strength) / (1 - before);
-                before = strength;
-
-                Color light = Color.FromArgb((byte)Math.Max(1, Math.Round(255 * add)), c.R, c.G, c.B);
-                Pen p = new Pen(new SolidColorBrush(light), 2 * Spread * (Layers - i) / Layers);
-                p.LineJoin = PenLineJoin.Round;
-                p.Freeze();
-                _layers[i] = p;
+                double k = _strength[i];
+                px[4 * i] = (byte)Math.Round(c.B * k);
+                px[4 * i + 1] = (byte)Math.Round(c.G * k);
+                px[4 * i + 2] = (byte)Math.Round(c.R * k);
+                px[4 * i + 3] = (byte)Math.Round(255 * k);
             }
+            int w = (int)Area.Width * PixelsPerUnit, h = (int)Area.Height * PixelsPerUnit;
+            _halo = BitmapSource.Create(w, h, 96, 96, PixelFormats.Pbgra32, null, px, w * 4);
+            _halo.Freeze();
+        }
+
+        // Strongest at the outline of the body, fading evenly to nothing with the distance from it
+        private static double[] MeasureStrength(Geometry shape)
+        {
+            List<Point> outline = new List<Point>();
+            foreach (PathFigure f in shape.GetFlattenedPathGeometry(0.1, ToleranceType.Absolute).Figures)
+            {
+                outline.Add(f.StartPoint);
+                foreach (PathSegment seg in f.Segments)
+                {
+                    PolyLineSegment many = seg as PolyLineSegment;
+                    LineSegment one = seg as LineSegment;
+                    if (many != null) outline.AddRange(many.Points);
+                    else if (one != null) outline.Add(one.Point);
+                }
+            }
+
+            int w = (int)Area.Width * PixelsPerUnit, h = (int)Area.Height * PixelsPerUnit;
+            double[] strength = new double[w * h];
+            for (int i = 0; i < strength.Length; i++)
+            {
+                double x = Area.X + (i % w + 0.5) / PixelsPerUnit;
+                double y = Area.Y + (i / w + 0.5) / PixelsPerUnit;
+                double nearest = double.MaxValue;
+                bool inside = false;
+                for (int k = 0; k < outline.Count; k++)
+                {
+                    Point p = outline[k], q = outline[(k + 1) % outline.Count];
+                    double dx = q.X - p.X, dy = q.Y - p.Y, len = dx * dx + dy * dy;
+                    double t = len > 0 ? Math.Max(0, Math.Min(1, ((x - p.X) * dx + (y - p.Y) * dy) / len)) : 0;
+                    double ex = x - p.X - t * dx, ey = y - p.Y - t * dy;
+                    nearest = Math.Min(nearest, ex * ex + ey * ey);
+                    if ((p.Y > y) != (q.Y > y) && x < p.X + (y - p.Y) * dx / dy) inside = !inside;
+                }
+                double near = inside ? 1 : Math.Max(0, 1 - Math.Sqrt(nearest) / Spread);
+                strength[i] = 0.75 * near * near;
+            }
+            return strength;
         }
 
         // time is in 60ths of a second
-        public void Draw(DrawingContext dc, double time, Geometry body)
+        public void Draw(DrawingContext dc, double time)
         {
             double pulse = 1 + 0.02 * Math.Sin(0.045 * time);
             MatrixTransform t = new MatrixTransform(pulse, 0, 0, pulse, 0, CenterY * (1 - pulse));
             t.Freeze();
             dc.PushTransform(t);
-            for (int i = 0; i < Layers; i++) dc.DrawGeometry(null, _layers[i], body);
+            dc.DrawImage(_halo, Area);
             dc.Pop();
         }
 
@@ -2178,11 +2221,10 @@ namespace CaterpillarOverlay
             return Lit(c, sat);
         }
 
-        // The light is a stronger tint than the body, so that it shows around light caterpillars too
+        // The light has the same hue as the body, but is a stronger tint so that it shows around light ones too
         private static Color LightFrom(Color body)
         {
             double sat = Saturation(body);
-            if (sat < 0.05) return Color.FromRgb(190, 230, 255);     // white: a cool white light
             return Lit(body, Math.Min(1, sat + Math.Min(0.35, 1.5 * sat)));
         }
 
@@ -2260,7 +2302,7 @@ namespace CaterpillarOverlay
                 ctx.BezierTo(new Point(-30, -11), new Point(-36, -18), new Point(-37.5, -25.5), true, false);
                 ctx.BezierTo(new Point(-37.5, -34), new Point(-36, -40), new Point(-32, -40), true, false);
             }
-            if ((PreviewTraits & TraitFlags.Glow) != 0) new GlowArt(BodyColor).Draw(dc, 0, body);
+            if ((PreviewTraits & TraitFlags.Glow) != 0) new GlowArt(BodyColor, body).Draw(dc, 0);
             dc.DrawGeometry(bodyBrush, borderPen, body);
 
             Pen legPen = new Pen(new SolidColorBrush(Color.FromRgb(86, 76, 86)), 2.2);
@@ -6503,7 +6545,7 @@ namespace CaterpillarOverlay
             return b;
         }
 
-        private static readonly StreamGeometry BodyShape = Shape(delegate(StreamGeometryContext ctx)
+        internal static readonly StreamGeometry BodyShape = Shape(delegate(StreamGeometryContext ctx)
         {
             ctx.BeginFigure(new Point(-32, -40), true, true);
             ctx.LineTo(new Point(-27, -40), true, false);
@@ -6593,7 +6635,7 @@ namespace CaterpillarOverlay
             placeTransform.Freeze();
             dc.PushTransform(placeTransform);
 
-            if (m.Glow != null) m.Glow.Draw(dc, _tickCount, BodyShape);
+            if (m.Glow != null) m.Glow.Draw(dc, _tickCount);
             dc.DrawGeometry(m.BodyBrush, m.BorderPen, BodyShape);
 
             // when it leans to push, each leg stretches or folds so that its foot stays on the floor
