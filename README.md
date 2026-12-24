@@ -18,7 +18,7 @@ There are no packages to install, and you don't need Visual Studio.
 Download or clone the repository, then double-click `RunCaterpillars.bat`. The script:
 
 1. Closes any copy of `CaterpillarOverlay.exe` that is already running and deletes the old build.
-2. Compiles `CaterpillarOverlay.cs` into `CaterpillarOverlay.exe` in the same folder.
+2. Compiles `CaterpillarOverlay.cs` into `CaterpillarOverlay.exe` in the same folder, with `Caterpillar.ico` as its icon.
 3. Starts it. If the build fails, the window stays open with the compiler error.
 
 Once it is built, you can also start `CaterpillarOverlay.exe` directly.
@@ -91,7 +91,7 @@ Each custom caterpillar gets a button in the menu. Click the button to remove it
 
 ## How the code works
 
-Everything is in one C# file, `CaterpillarOverlay.cs`, using WPF for the overlay and Windows Forms for the tray icon and screen colour picker. All the artwork is drawn in code, so there are no image files.
+Everything is in one C# file, `CaterpillarOverlay.cs`, using WPF for the overlay and Windows Forms for the tray icon and screen colour picker. All the artwork in the app is drawn in code. The only image file is `Caterpillar.ico`, the icon of the `.exe`.
 
 | Part | What it does |
 | --- | --- |
