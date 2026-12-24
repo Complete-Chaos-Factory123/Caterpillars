@@ -223,7 +223,6 @@ namespace CaterpillarOverlay
         public double ChuteFetchT;
         public double ChuteSpan;    // length of the cloth when it started collecting
         public double ChutePull;    // how the cloth was stretched then, -1 to 1
-        public double ChuteAway;    // 0 to 1 while the collected bundle is put away
         public double ChuteLoose;   // 1 while tied on, then fades to 0
         public bool Dropped;        // let go by the mouse
         public bool FeetOnFloor;    // leaning, but every foot still reaches the floor (pushing the ramp)
@@ -5202,7 +5201,7 @@ namespace CaterpillarOverlay
 
             double moveSpd = 0;
 
-            if (m.ChuteFetch != 0 && DragsChute(m) && m.ChuteAway <= 0)
+            if (m.ChuteFetch != 0 && DragsChute(m))
             {
                 AnimateLegs(m, d, CollectChute(m, d));
                 return;
@@ -5870,8 +5869,9 @@ namespace CaterpillarOverlay
         }
 
         // After touchdown the canopy loses its air and drops behind the caterpillar as a heap of cloth. The caterpillar
-        // drags it along, then turns round and walks back over the cloth, collecting it in a bundle on its back. If it jumps, eats or is picked up
-        // first, the cords come loose and the cloth fades. Either way it is gone within ChuteStay + 330 of touchdown.
+        // drags it along, then turns round and walks back over the cloth, gathering it up until it is gone. If it
+        // jumps, eats or is picked up first, the cords come loose and the cloth fades. Either way it is gone within
+        // ChuteStay + 330 of touchdown.
         private void UpdateLandedChute(Monster m, double d)
         {
             double size = 1.08 * m.SizeScale;
@@ -5889,7 +5889,6 @@ namespace CaterpillarOverlay
                 m.ChuteGround = tied ? m.Y : _screenH - 4;
                 m.ChuteTip = 0;
                 m.ChuteFetch = 0;
-                m.ChuteAway = 0;
                 m.ChuteRipple = 0;
                 m.ChuteSink = Clamp(m.Vy, 0, 3);
                 m.ChuteSide = -m.Dir;
@@ -5911,11 +5910,6 @@ namespace CaterpillarOverlay
                 m.ChuteGround = m.Y;
 
                 if (m.ChuteFetch == 0 && m.ChuteDown > ChuteStay) StartCollecting(m, size);
-                if (m.ChuteAway > 0)
-                {
-                    m.ChuteAway += 0.02 * d;
-                    if (m.ChuteAway >= 1) { m.Chute = 0; m.ChuteDown = 0; return; }
-                }
             }
             if (m.ChuteFetch != 0) return;
 
@@ -6006,9 +6000,8 @@ namespace CaterpillarOverlay
             m.ChuteFetchT += d;
             if (m.Dir * (m.ChuteTailX - m.ChuteHeadX) <= 1)
             {
-                m.ChuteHeadX = m.ChuteTailX;
-                m.ChuteAway = 0.001;            // all collected; carry on this way
-                m.Sy = 1.08;
+                m.Chute = 0;                    // all collected; carry on this way
+                m.ChuteDown = 0;
                 m.Speed = 1.5;
                 m.Timer = 90;
             }
@@ -7202,22 +7195,6 @@ namespace CaterpillarOverlay
             {
                 dc.DrawGeometry(ChuteBrush, ChuteClothPen, cloth);
                 if (taken < 0.6) dc.DrawGeometry(null, ChuteRibPen, folds);
-            }
-            if (taken > 0.02)
-            {
-                // The bundle on its back grows as the cloth is collected, then sinks away
-                double grown = Math.Sqrt(taken) * (1 - Ease((m.ChuteAway - 0.6) / 0.4)) * size;
-                Point foot = new Point(m.ChuteEndX, m.ChuteEndY + 1.5 * size);
-                StreamGeometry bundle = new StreamGeometry();
-                using (StreamGeometryContext ctx = bundle.Open())
-                {
-                    ctx.BeginFigure(new Point(foot.X - 10 * grown, foot.Y), true, true);
-                    ctx.BezierTo(new Point(foot.X - 12 * grown, foot.Y - 17 * grown), new Point(foot.X + 12 * grown, foot.Y - 17 * grown),
-                        new Point(foot.X + 10 * grown, foot.Y), true, true);
-                }
-                bundle.Freeze();
-                dc.DrawGeometry(ChuteBrush, ChuteClothPen, bundle);
-                dc.DrawLine(ChuteCordPen, new Point(foot.X, foot.Y - 12.7 * grown), foot);      // strapped up
             }
             dc.Pop();
         }
