@@ -38,7 +38,7 @@ Three caterpillars (Pink, Yellow and Green) appear at startup, along with a cate
 - **Feed** drops a sandwich. Click it again for more, up to 15 at a time.
 - The coloured circles add or remove the built-in caterpillars. Hover over one to see its personality.
 - **Configure your own caterpillar** opens the designer.
-- **Parachutes**, when ticked, makes caterpillars you drop or throw float down on a parachute instead of tumbling, so they don't cry when they land.
+- **Parachutes**, when ticked, saves caterpillars from long falls, whether you dropped them or they tripped off an edge. They tumble a little, then a parachute opens and floats them down. Short drops need no parachute, though now and then a caterpillar slips through the edge it lands on and has a long fall after all. The ones you drop don't cry.
 - Drag the `::` grip to move the menu. The **–** button hides it and the **X** button exits the app.
 
 **Mouse**

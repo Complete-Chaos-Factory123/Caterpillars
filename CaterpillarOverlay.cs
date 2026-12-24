@@ -206,8 +206,10 @@ namespace CaterpillarOverlay
         public double JumpGrav = 0.42;
         public int BouncesLeft;
         public double SparkleCd;
-        public double Chute;        // how far its parachute is open, 0 (none) to 1
-        public double SwayT;
+        public double Chute;        // parachute: 0 none, up to ChuteOut it streams out, up to 1 it fills with air
+        public double ChuteT;       // time spent under the filled canopy
+        public double ChuteRot;     // lean of the canopy, which trails behind the caterpillar
+        public bool Dropped;        // let go by the mouse
         public bool FeetOnFloor;    // leaning, but every foot still reaches the floor (pushing the ramp)
 
         public bool Has(TraitFlags f) { return (Traits & f) != 0; }
@@ -3784,6 +3786,7 @@ namespace CaterpillarOverlay
             hit.FromPlatId = 0;
             hit.Trip = false;
             hit.IsBounceHop = false;
+            hit.Dropped = false;
             hit.ToFloor = false;
             hit.BouncesLeft = 0;
             hit.Vx = 0;
@@ -4076,16 +4079,6 @@ namespace CaterpillarOverlay
                 m.Mood = "happy";
                 m.Timer = 45;
             }
-            else if (_parachutes)
-            {
-                m.State = "float";
-                m.Mood = "happy";
-                m.LookDown = false;
-                m.Chute = 0;
-                m.SwayT = 0;
-                m.Vx = Clamp(vx, -14, 14);
-                m.Vy = Clamp(vy, -12, 12);
-            }
             else
             {
                 bool cloud = m.Has(TraitFlags.CloudHopper);
@@ -4099,6 +4092,7 @@ namespace CaterpillarOverlay
                 m.State = "jump";
                 m.JumpGrav = cloud ? 0.18 : 0.42;
                 m.Trip = !cloud || (dramatic && Hypot(vx, vy) > 9);
+                m.Dropped = true;
                 m.Mood = m.Trip ? "meh" : "pleased";
                 m.LookDown = m.Trip;
                 m.Vx = Clamp(vx, -14, 14);
@@ -4211,7 +4205,7 @@ namespace CaterpillarOverlay
                 _ownArt.Add(new Rect(m.X - reach, m.Y - reach - 6, 2 * reach, reach + 6 + (m.State == "jump" || m.State == "drag" || m.State == "float" ? reach : 10)));
                 if (m.Chute > 0)
                 {
-                    double half = 80 * m.SizeScale + 2 * Math.Abs(m.Vx);
+                    double half = 125 * m.SizeScale + 2 * Math.Abs(m.Vx);
                     double top = 112 * m.SizeScale + 2 * Math.Abs(m.Vy);
                     _ownArt.Add(new Rect(m.X - half, m.Y - top, 2 * half, top));
                 }
@@ -5075,7 +5069,12 @@ namespace CaterpillarOverlay
 
             SpawnSparkles(m, d);
 
-            if (m.State != "float" && m.Chute > 0) m.Chute = Math.Max(0, m.Chute - 0.08 * d);   // folds away
+            if (m.State != "float" && m.Chute > 0)
+            {
+                // The empty canopy tips over behind it and folds away
+                m.Chute = Math.Max(0, m.Chute - 0.05 * d);
+                m.ChuteRot = Clamp(m.ChuteRot - 0.08 * m.Dir * d, -1.4, 1.4);
+            }
 
             FoodItem food = GetActiveFood(m);
             if (food != null && m.State != "eat") m.FoodT += d;
@@ -5649,6 +5648,23 @@ namespace CaterpillarOverlay
                     }
                 }
 
+                if (_parachutes && NeedsParachute(m))
+                {
+                    m.State = "float";
+                    m.Trip = false;
+                    m.Dropped = false;
+                    m.Target = null;
+                    m.FromPlatId = 0;
+                    m.BouncesLeft = 0;
+                    m.Chute = 0;
+                    m.ChuteT = 0;
+                    m.ChuteRot = Math.Atan2(-m.Vx, m.Vy);
+                    m.Rot = Math.IEEERemainder(m.Rot, 2 * Math.PI);
+                    UpdateFloating(m, d, food);
+                    AnimateLegs(m, d, moveSpd);
+                    return;
+                }
+
                 m.X += m.Vx * d;
                 m.Y += m.Vy * d;
 
@@ -5682,7 +5698,14 @@ namespace CaterpillarOverlay
                             if (hit != null && p.Y >= hit.Y) continue;
                             if (m.X >= p.Left && m.X <= p.Right && prevY <= p.Y + 10 && m.Y >= p.Y - 2) hit = p;
                         }
-                        if (hit != null)
+                        if (hit != null && _parachutes && (m.Trip || m.Dropped) && !hit.IsFloor &&
+                            FarToFall(m.X, hit.Y + 12, ChuteFallLeft + 30) && _rng.NextDouble() < SlipChance)
+                        {
+                            // now and then it slips through the edge, and a short fall becomes a long one
+                            m.FromPlatId = hit.Id;
+                            m.AirT = 0;
+                        }
+                        else if (hit != null)
                         {
                             double fallThreshold = m.Has(TraitFlags.Crybaby) ? 75.0 : 155.0;
                             double vyThreshold = m.Has(TraitFlags.Crybaby) ? 7.5 : 11.5;
@@ -5704,8 +5727,9 @@ namespace CaterpillarOverlay
                     m.Sy = 0.78;
                     m.LookDown = false;
 
-                    bool softFloor = m.ToFloor || m.IsBounceHop || (m.Has(TraitFlags.CloudHopper) && !(m.Has(TraitFlags.Crybaby) && m.Trip));
+                    bool softFloor = m.ToFloor || (_parachutes && m.Dropped) || m.IsBounceHop || (m.Has(TraitFlags.CloudHopper) && !(m.Has(TraitFlags.Crybaby) && m.Trip));
                     m.IsBounceHop = false;
+                    m.Dropped = false;
 
                     if (softFloor)
                     {
@@ -5771,26 +5795,67 @@ namespace CaterpillarOverlay
             AnimateLegs(m, d, moveSpd);
         }
 
-        // Dangling from a parachute: it opens once the caterpillar stops rising, then brings it down slowly,
-        // swinging, to a landing that never hurts.
+        private const double ChuteOut = 0.4;          // Chute value at which the canopy is out and starts to fill
+        private const double ChuteFallLeft = 130;     // a parachute needs about this much height to be any use
+
+        private const double SlipChance = 0.3;        // how often a short fall goes through the edge it lands on
+
+        // True once it is dropping fast, not on its way to somewhere it aimed for, with a long way still to go
+        private bool NeedsParachute(Monster m)
+        {
+            if (m.Vy < 5 || m.ToFloor || m.IsBounceHop) return false;
+            if (!m.Trip && m.Target != null && m.Y < m.Target.Y + 30) return false;
+
+            return FarToFall(m.X, m.Y - 10, ChuteFallLeft + 10);
+        }
+
+        // True when nothing at x would catch a caterpillar within this distance below y
+        private bool FarToFall(double x, double y, double distance)
+        {
+            if (_screenH - 4 - y < distance) return false;
+            for (int i = 0; i < _platforms.Count; i++)
+            {
+                Platform p = _platforms[i];
+                if (p.Y > y && p.Y - y < distance && x >= p.Left && x <= p.Right) return false;
+            }
+            return true;
+        }
+
+        // How full of air the canopy is, 0 to 1
+        private static double ChuteFill(Monster m)
+        {
+            double t = Clamp((m.Chute - ChuteOut) / (1 - ChuteOut), 0, 1);
+            return t * t * (3 - 2 * t);
+        }
+
+        // Under a parachute: the canopy streams out, fills and brakes the fall with a tug, then the caterpillar
+        // swings slowly down to a landing that never hurts.
         private void UpdateFloating(Monster m, double d, FoodItem food)
         {
             double prevY = m.Y;
-            if (m.Vy > -2) m.Chute = Math.Min(1, m.Chute + 0.06 * d);
-            double sink = m.Has(TraitFlags.CloudHopper) ? 1.5 : 2.1;
-            m.Vy += (0.42 * (1 - m.Chute) + 0.15 * m.Chute * (sink - m.Vy)) * d;
-            m.Vx *= Math.Pow(1 - 0.05 * m.Chute, d);
+            double was = m.Chute;
+            m.Chute = Math.Min(1, m.Chute + 0.05 * d);
+            double fill = ChuteFill(m);
+            if (was < 0.7 && m.Chute >= 0.7) m.Sy = 1.14;      // the cords pull tight
 
-            // The caterpillar swings while the canopy, about 100 above its feet, stays steady
-            double before = 11 * Math.Sin(m.SwayT);
-            m.SwayT += 0.045 * m.Chute * d;
-            double sway = 11 * Math.Sin(m.SwayT);
+            // Air resistance grows with the square of the speed and with the size of the canopy
+            double speed = Hypot(m.Vx, m.Vy);
+            double brake = 1 + 0.095 * (0.02 + 0.98 * fill * fill) * speed * d;
+            m.Vx /= brake;
+            m.Vy = (m.Vy + (m.JumpGrav > 0 ? m.JumpGrav : 0.42) * d) / brake;
+
+            // The caterpillar swings below the canopy, widely at first
+            double before = ChuteSway(m.ChuteT);
+            m.ChuteT += fill * d;
+            double sway = ChuteSway(m.ChuteT);
             m.X += m.Vx * d + (sway - before) * m.SizeScale;
             m.Y += m.Vy * d;
-            double lean = Clamp(-sway / 100 - 0.03 * m.Vx, -0.35, 0.35);
-            m.Rot += (lean - m.Rot) * Math.Min(1.0, 0.25 * d);
-            m.Mood = "happy";
-            m.LookDown = false;
+
+            double trail = Clamp(0.7 * Math.Atan2(-m.Vx, Math.Max(m.Vy, 1)) - sway / 100, -0.9, 0.9);
+            m.ChuteRot += (trail - m.ChuteRot) * Math.Min(1.0, 0.2 * d);
+            m.Rot += (Clamp(trail, -0.35, 0.35) - m.Rot) * Math.Min(1.0, (0.05 + 0.2 * fill) * d);
+            m.Mood = fill > 0.5 ? "happy" : "meh";
+            m.LookDown = fill <= 0.5;
 
             if (m.X < ScreenPad) { m.X = ScreenPad; m.Vx = 0.6 * Math.Abs(m.Vx); }
             if (m.X > _screenW - ScreenPad) { m.X = _screenW - ScreenPad; m.Vx = -0.6 * Math.Abs(m.Vx); }
@@ -5823,6 +5888,8 @@ namespace CaterpillarOverlay
                 m.Timer = 40;
             }
         }
+
+        private static double ChuteSway(double t) { return (10 + 10 * Math.Exp(-t / 90)) * Math.Sin(0.045 * t); }
 
         private void SpawnTear(Monster m)
         {
@@ -6091,8 +6158,9 @@ namespace CaterpillarOverlay
             m.LookDown = false;
             m.IsBounceHop = false;
 
-            bool shouldCry = hardFall && (!m.Has(TraitFlags.CloudHopper) || (m.Has(TraitFlags.Crybaby) && m.Trip));
+            bool shouldCry = hardFall && !(_parachutes && m.Dropped) && (!m.Has(TraitFlags.CloudHopper) || (m.Has(TraitFlags.Crybaby) && m.Trip));
             bool busy = food != null || (m.Has(TraitFlags.FleesMouse) && m.FearT > 0);
+            m.Dropped = false;
 
             if (shouldCry)
             {
@@ -6144,6 +6212,7 @@ namespace CaterpillarOverlay
             m.Mood = "meh";
             m.Plat = null;
             m.Trip = true;
+            m.Dropped = false;
             m.BouncesLeft = 0;
             m.Vx = m.Dir * (2.0 + 2.0 * _rng.NextDouble());
             m.Vy = -3.1;
@@ -6775,12 +6844,18 @@ namespace CaterpillarOverlay
             ctx.LineTo(new Point(-0.6, -24.3), true, false);
         });
 
-        // open: 0 to 1; a half-open canopy is narrow and hangs low
-        private static void DrawChute(DrawingContext dc, double open)
+        private static void DrawChute(DrawingContext dc, Monster m, Point tie, double sx, double sy)
         {
-            double ease = open * (2 - open);
+            double fill = ChuteFill(m);
+            double wobble = 0.16 * Math.Exp(-m.ChuteT / 14) * Math.Sin(0.3 * m.ChuteT);    // it overfills, then settles
+            double wide = (0.1 + 0.9 * fill) * (1 + wobble);
+            double tall = (0.15 + 0.85 * Math.Min(1, m.Chute / ChuteOut)) * (1 - 0.6 * wobble);
+
             Matrix unfold = Matrix.Identity;
-            unfold.ScaleAt(0.12 + 0.88 * ease, 0.25 + 0.75 * ease, ChuteTie.X, ChuteTie.Y);
+            unfold.Translate(-ChuteTie.X, -ChuteTie.Y);
+            unfold.Scale(sx * wide, sy * tall);
+            unfold.Rotate(m.ChuteRot * 180.0 / Math.PI);
+            unfold.Translate(tie.X, tie.Y);
             MatrixTransform t = new MatrixTransform(unfold);
             t.Freeze();
             dc.PushTransform(t);
@@ -6810,7 +6885,13 @@ namespace CaterpillarOverlay
             dc.PushTransform(placeTransform);
 
             if (m.Glow != null) m.Glow.Draw(dc, _tickCount);
-            if (m.Chute > 0) DrawChute(dc, m.Chute);
+            if (m.Chute > 0)
+            {
+                // behind the body, but upright whichever way the body is turned
+                dc.Pop();
+                DrawChute(dc, m, place.Transform(ChuteTie), sx, scale);
+                dc.PushTransform(placeTransform);
+            }
             dc.DrawGeometry(m.BodyBrush, m.BorderPen, BodyShape);
 
             // when it leans to push, each leg stretches or folds so that its foot stays on the floor
@@ -7129,7 +7210,7 @@ namespace CaterpillarOverlay
 
         private static bool IsBehindGlass(Monster m, DrinkScene s)
         {
-            double reach = 60 * m.SizeScale * (1 + 0.5 * m.Chute);
+            double reach = 60 * m.SizeScale * (1 + 0.8 * m.Chute);
             return Math.Abs(m.X - s.X) < reach + 15 && m.Y > s.Y - 64 * DrinkScale - reach && m.Y < s.Y + 2 * reach;
         }
 
