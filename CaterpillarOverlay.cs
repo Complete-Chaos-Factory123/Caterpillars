@@ -119,6 +119,41 @@ namespace CaterpillarOverlay
         public double ProgL;
     }
 
+    public enum DrinkPhase
+    {
+        Falling,    // the glass is dropping in
+        Fetch,      // the caterpillar leaves the screen to get its ramp
+        PushRamp,   // it pushes the ramp up to the glass with its head
+        Climb,      // it walks up the ramp
+        Sip,        // it drinks through the straw
+        Hop,        // it hops over the glass to the other side
+        PushRampAway, // it pushes the ramp back off the screen
+        PushOut     // it comes back and pushes the empty glass off too
+    }
+
+    // One "embeverage" drink, from the glass falling to it being pushed off the screen
+    public class DrinkScene
+    {
+        public DrinkPhase Phase = DrinkPhase.Falling;
+        public Monster Drinker;
+        public bool Engaged;        // the drinker is in position for this phase (false again if it gets interrupted)
+        public int Side;            // screen edge the ramp comes from and the glass leaves by: -1 left, 1 right
+        public double X, Y, Vy;     // centre of the glass base
+        public double Sy = 1.0;
+        public double Level = 1.0;  // how full the glass is, 0 to 1
+        public double RampX;        // upright face of the ramp, next to the glass
+        public double RampH;
+        public bool RampOut;        // the ramp has been fetched
+        public Platform Ground;     // the taskbar, or null for the bottom of the screen
+        public double GroundY;
+        public double T;
+        public bool Napping;        // the drinker dozed off where it stands and will carry on from there
+        public double BreakT;       // time left before the drinker comes back from a break
+        public int Breaks;          // breaks taken to visit the cursor
+        public bool Tripped;        // a clumsy drinker only falls off the ramp once
+        public double MoveSpd;      // how fast the drinker is walking, for its legs
+    }
+
     public class Particle
     {
         public double X, Y, Vx, Vy, Gy, Life, MaxLife, Phase, Size, Rot, RotSpd;
@@ -140,8 +175,8 @@ namespace CaterpillarOverlay
         public double X, Y, Vx, Vy;
         public int Dir = 1;
         public int VDir = -1;
-        public string State = "walk"; // walk, idle, jump, cry, eat, drag, sleep
-        public string Mood = "happy"; // happy, pleased, meh, sad, eat, sleep
+        public string State = "walk"; // walk, idle, jump, cry, eat, drag, sleep, drink
+        public string Mood = "happy"; // happy, pleased, meh, sad, eat, sleep, sip
         public double Timer;
         public Platform Plat;
         public Platform Target;
@@ -169,6 +204,7 @@ namespace CaterpillarOverlay
         public double JumpGrav = 0.42;
         public int BouncesLeft;
         public double SparkleCd;
+        public bool FeetOnFloor;    // leaning, but every foot still reaches the floor (pushing the ramp)
 
         public bool Has(TraitFlags f) { return (Traits & f) != 0; }
         public double SizeScale { get { return Has(TraitFlags.Child) ? 0.72 : 1.0; } }
@@ -215,6 +251,7 @@ namespace CaterpillarOverlay
     {
         public const int GWL_EXSTYLE = -20;
         public const int WS_EX_TOPMOST = 0x00000008;
+        public const int WS_EX_TRANSPARENT = 0x00000020;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
         public const int WS_EX_NOACTIVATE = 0x08000000;
         public const int WM_NCHITTEST = 0x0084;
@@ -276,6 +313,9 @@ namespace CaterpillarOverlay
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool SetProp(IntPtr hWnd, string lpString, IntPtr hData);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
@@ -303,6 +343,14 @@ namespace CaterpillarOverlay
         [DllImport("dwmapi.dll")]
         public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 
+        // Windows assumes that any window covering a whole monitor is a full-screen app and drops the
+        // taskbar behind it. This documented property says the window is not one. The shell reads it
+        // when the window is shown, so call this after the handle exists but before the first show.
+        public static void KeepTaskbarVisible(IntPtr hWnd)
+        {
+            SetProp(hWnd, "NonRudeHWND", new IntPtr(1));
+        }
+
         public static void EnableDpiAwareness()
         {
             try
@@ -323,7 +371,14 @@ namespace CaterpillarOverlay
         // the background. The fast thread re-applies the cached results relative to wherever each
         // window currently is, so everything follows a window while it is being dragged.
         private const int FastIntervalMs = 12;
+        private const int IdleIntervalMs = 30;       // used while nothing on the screen is moving
         private const int DeepMinGapMs = 40;
+        private const double MinSurface = 34;        // narrowest edge a caterpillar can stand on
+        private const int MaxPlatforms = 300;
+        private const int MaxSegs = 300;             // per window
+        private const bool WalkOnText = true;        // false: only borders count, never the tops of words
+        private const int MaxUiaWindows = 8;
+        private const int BackgroundScansPerPass = 2;
 
         private readonly object _lock = new object();
         private readonly object _winLock = new object();
@@ -343,6 +398,8 @@ namespace CaterpillarOverlay
         private double _originY = 0;
         private double _screenW = 1920;
         private double _screenH = 1080;
+        private volatile Rect[] _ownArt = new Rect[0];   // where the overlay itself is drawing
+        private volatile int _innerVersion;          // goes up whenever _inner changes
         private Thread _fastThread;
         private Thread _deepThread;
 
@@ -352,10 +409,10 @@ namespace CaterpillarOverlay
         private readonly Dictionary<IntPtr, string> _classCache = new Dictionary<IntPtr, string>();
         private readonly StringBuilder _clsBuf = new StringBuilder(128);
         private int _classCacheStamp = Environment.TickCount;
-        private readonly double[] _segAL = new double[64];
-        private readonly double[] _segAR = new double[64];
-        private readonly double[] _segBL = new double[64];
-        private readonly double[] _segBR = new double[64];
+        private double[] _segAL = new double[64];
+        private double[] _segAR = new double[64];
+        private double[] _segBL = new double[64];
+        private double[] _segBR = new double[64];
 
         // scratch data owned by the deep thread
         private readonly Dictionary<IntPtr, Rect> _deepLast = new Dictionary<IntPtr, Rect>();
@@ -386,7 +443,50 @@ namespace CaterpillarOverlay
             ControlType.Slider.Id,
             ControlType.ProgressBar.Id,
             ControlType.Document.Id,
-            ControlType.Custom.Id
+            ControlType.Custom.Id,
+            ControlType.CheckBox.Id,
+            ControlType.RadioButton.Id,
+            ControlType.SplitButton.Id,
+            ControlType.List.Id,
+            ControlType.Tree.Id,
+            ControlType.DataGrid.Id,
+            ControlType.Table.Id,
+            ControlType.Menu.Id,
+            ControlType.StatusBar.Id,
+            ControlType.Spinner.Id,
+            ControlType.Calendar.Id,
+            ControlType.Window.Id
+        };
+
+        // Controls whose text or picture can be seen even when they have no border of their own
+        private static readonly HashSet<int> InkTypes = new HashSet<int>
+        {
+            ControlType.Button.Id,
+            ControlType.Edit.Id,
+            ControlType.ComboBox.Id,
+            ControlType.TabItem.Id,
+            ControlType.MenuItem.Id,
+            ControlType.ListItem.Id,
+            ControlType.TreeItem.Id,
+            ControlType.DataItem.Id,
+            ControlType.Header.Id,
+            ControlType.HeaderItem.Id,
+            ControlType.Image.Id,
+            ControlType.Hyperlink.Id,
+            ControlType.Text.Id,
+            ControlType.CheckBox.Id,
+            ControlType.RadioButton.Id,
+            ControlType.SplitButton.Id
+        };
+
+        // Containers that hide whatever is scrolled outside them
+        private static readonly HashSet<int> ScrollingTypes = new HashSet<int>
+        {
+            ControlType.List.Id,
+            ControlType.Tree.Id,
+            ControlType.DataGrid.Id,
+            ControlType.Table.Id,
+            ControlType.Document.Id
         };
 
         private class WinInfo
@@ -402,12 +502,22 @@ namespace CaterpillarOverlay
         private class RelSeg
         {
             public double L, R, Y;
+            public Rect Source;      // the control it belongs to, also relative
+        }
+
+        // A control that might have an edge worth standing on, in screen coordinates
+        private class Candidate
+        {
+            public Rect Bounds;
+            public bool HasInk;      // shows text or a picture, which can be stood on if the control has no visible border
+            public bool IsText;      // may hold several lines
         }
 
         private class InnerCache
         {
             public double Width, Height;
             public int Stamp;
+            public bool TopVisible = true;
             public RelSeg[] Segs;
         }
 
@@ -427,6 +537,7 @@ namespace CaterpillarOverlay
         {
             public AutomationElement El;
             public int Depth;
+            public Rect Clip;     // the part of the screen this element's children can show up in
         }
 
         public void Start(IntPtr overlayHwnd, double scaleX, double scaleY, double originX, double originY, double screenW, double screenH)
@@ -457,6 +568,9 @@ namespace CaterpillarOverlay
             _screenH = screenH;
         }
 
+        // Tells the scanner where the caterpillars, their food and the menu are, so it never mistakes them for edges
+        public void SetOwnArt(Rect[] rects) { _ownArt = rects; }
+
         public void SetEnabled(bool enabled) { _enabled = enabled; }
         public void Stop() { _running = false; }
 
@@ -470,6 +584,11 @@ namespace CaterpillarOverlay
         private void FastLoop()
         {
             Stopwatch sw = new Stopwatch();
+            List<WinInfo> built = null;
+            IconSet builtIcons = null;
+            int builtVersion = 0;
+            double builtW = 0, builtH = 0, builtX = 0, builtY = 0;
+            int quiet = 0;
             while (_running)
             {
                 if (!_enabled)
@@ -484,14 +603,36 @@ namespace CaterpillarOverlay
                 {
                     List<WinInfo> wins = EnumerateWindows();
                     lock (_winLock) { _windows = wins; }
-                    List<Platform> found = BuildPlatforms(wins);
-                    lock (_lock) { _latest = found; }
+                    int version = _innerVersion;
+                    IconSet icons = _iconSet;
+                    bool sameWindows = SameWindows(built, wins);
+                    quiet = sameWindows ? quiet + 1 : 0;
+                    if (!sameWindows || version != builtVersion || icons != builtIcons ||
+                        builtW != _screenW || builtH != _screenH || builtX != _originX || builtY != _originY)
+                    {
+                        builtW = _screenW; builtH = _screenH; builtX = _originX; builtY = _originY;
+                        List<Platform> found = BuildPlatforms(wins);
+                        lock (_lock) { _latest = found; }
+                        built = wins;
+                        builtVersion = version;
+                        builtIcons = icons;
+                    }
                 }
-                catch { }
+                catch { built = null; }
 
-                int wait = FastIntervalMs - (int)sw.ElapsedMilliseconds;
+                int wait = (quiet > 80 ? IdleIntervalMs : FastIntervalMs) - (int)sw.ElapsedMilliseconds;
                 Thread.Sleep(wait > 1 ? wait : 1);
             }
+        }
+
+        private static bool SameWindows(List<WinInfo> a, List<WinInfo> b)
+        {
+            if (a == null || a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+            {
+                if (a[i].Hwnd != b[i].Hwnd || a[i].Bounds != b[i].Bounds) return false;
+            }
+            return true;
         }
 
         private bool TryGetWindowBounds(IntPtr hwnd, out Rect dip)
@@ -573,12 +714,23 @@ namespace CaterpillarOverlay
 
                 int ex = NativeMethods.GetWindowLong(hWnd, NativeMethods.GWL_EXSTYLE);
                 bool isTaskbar = cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd";
+                if (!isTaskbar)
+                {
+                    // click-through overlays are not something to stand on, and must not hide what is under them
+                    if ((ex & NativeMethods.WS_EX_TRANSPARENT) != 0) return true;
+
+                    // a window completely behind another one has no visible edges
+                    for (int i = 0; i < windows.Count; i++)
+                    {
+                        if (windows[i].Bounds.Contains(dip)) return true;
+                    }
+                }
                 if (!isTaskbar && (ex & NativeMethods.WS_EX_TOOLWINDOW) != 0 && dip.Width < 180)
                     return true;
 
                 bool isFs = !isTaskbar && dip.Width >= W * 0.94 && dip.Height >= H * 0.90;
                 windows.Add(new WinInfo { Hwnd = hWnd, Bounds = dip, ClassName = cls, IsFullScreen = isFs, IsTaskbar = isTaskbar });
-                return windows.Count < 28;
+                return windows.Count < 40;
             }, IntPtr.Zero);
 
             return windows;
@@ -612,13 +764,13 @@ namespace CaterpillarOverlay
             {
                 WinInfo w = windows[i];
 
-                if (w.Bounds.Top >= 20 && w.Bounds.Top <= H - 10)
+                InnerCache ic = caches[i];
+                if (w.Bounds.Top >= 20 && w.Bounds.Top <= H - 10 && (ic == null || ic.TopVisible))
                 {
-                    AddClippedSegment(result, occluders, w.Hwnd, Math.Max(2, w.Bounds.Left + 4), Math.Min(W - 2, w.Bounds.Right - 4), w.Bounds.Top, true, 44);
+                    AddClippedSegment(result, occluders, w.Hwnd, Math.Max(2, w.Bounds.Left + 4), Math.Min(W - 2, w.Bounds.Right - 4), w.Bounds.Top, true, w.Bounds.Left, w.Bounds.Top);
                 }
 
-                InnerCache ic = caches[i];
-                if (ic != null && (w.IsTaskbar || i < 6) && result.Count < 160 &&
+                if (ic != null && result.Count < MaxPlatforms &&
                     Math.Abs(ic.Width - w.Bounds.Width) <= 3 && Math.Abs(ic.Height - w.Bounds.Height) <= 3)
                 {
                     ApplyInner(ic, w, occluders, result, W, H);
@@ -643,22 +795,19 @@ namespace CaterpillarOverlay
                         double ty = tr.Top / sy - oy;
                         if (ty > 40 && ty < H - 4)
                         {
-                            AddClippedSegment(result, _noOccluders, tb, Math.Max(2, tr.Left / sx - ox), Math.Min(W - 2, tr.Right / sx - ox), ty, true, 44);
+                            AddClippedSegment(result, _noOccluders, tb, Math.Max(2, tr.Left / sx - ox), Math.Min(W - 2, tr.Right / sx - ox), ty, true, tr.Left / sx - ox, ty);
                         }
                     }
                 }
 
                 IconSet icons = _iconSet;
                 IconSeg[] iconSegs = icons.Segs;
-                for (int k = 0; k < iconSegs.Length && result.Count < 210; k++)
+                for (int k = 0; k < iconSegs.Length && result.Count < MaxPlatforms; k++)
                 {
                     IconSeg seg = iconSegs[k];
                     double cl = Math.Max(2, seg.L);
                     double cr = Math.Min(W - 2, seg.R);
-                    if (cr - cl >= 34)
-                    {
-                        AddClippedSegment(result, occluders, icons.ListView, cl, cr, seg.Y, false, 34);
-                    }
+                    AddClippedSegment(result, occluders, icons.ListView, cl, cr, seg.Y, false, 0, 0);
                 }
             }
 
@@ -694,7 +843,7 @@ namespace CaterpillarOverlay
             double top = w.Bounds.Top;
             RelSeg[] segs = ic.Segs;
 
-            for (int k = 0; k < segs.Length && dest.Count < 165; k++)
+            for (int k = 0; k < segs.Length && dest.Count < MaxPlatforms; k++)
             {
                 RelSeg s = segs[k];
                 double t = top + s.Y;
@@ -702,76 +851,38 @@ namespace CaterpillarOverlay
 
                 double cl = Math.Max(2, left + s.L);
                 double cr = Math.Min(W - 2, left + s.R);
-                if (cr - cl >= 44)
-                {
-                    AddClippedSegment(dest, occluders, w.Hwnd, cl, cr, t, false, 44);
-                }
+                AddClippedSegment(dest, occluders, w.Hwnd, cl, cr, t, false, left, top);
             }
         }
 
-        // Splits a horizontal surface around every window that sits above it and adds what is left
-        private void AddClippedSegment(List<Platform> dest, List<Rect> occluders, IntPtr hwnd, double l, double r, double y, bool isWinTop, double minWidth)
+        // Adds the parts of a horizontal edge that can really be seen: not behind a window above it, and not
+        // doubled up with an edge that is already there. originX/originY is the corner of the window it is in.
+        private void AddClippedSegment(List<Platform> dest, List<Rect> occluders, IntPtr hwnd, double l, double r, double y, bool isWinTop, double originX, double originY)
         {
-            if (r - l < minWidth) return;
-
-            double[] curL = _segAL;
-            double[] curR = _segAR;
-            double[] nxtL = _segBL;
-            double[] nxtR = _segBR;
+            if (r - l < MinSurface) return;
+            if (r < 60 || l > _screenW - 60) return;      // a sliver at the screen side: no room to stay in view
+            _segAL[0] = l;
+            _segAR[0] = r;
             int n = 1;
-            curL[0] = l;
-            curR[0] = r;
 
-            for (int i = 0; i < occluders.Count; i++)
+            for (int i = 0; i < occluders.Count && n > 0; i++)
             {
                 Rect occ = occluders[i];
-                if (y < occ.Top - 2 || y > occ.Bottom + 2) continue;
-
-                int m = 0;
-                for (int s = 0; s < n; s++)
-                {
-                    double sl = curL[s];
-                    double sr = curR[s];
-                    if (occ.Right <= sl || occ.Left >= sr)
-                    {
-                        if (m < 62) { nxtL[m] = sl; nxtR[m] = sr; m++; }
-                    }
-                    else
-                    {
-                        if (occ.Left - sl >= minWidth && m < 62) { nxtL[m] = sl; nxtR[m] = occ.Left; m++; }
-                        if (sr - occ.Right >= minWidth && m < 62) { nxtL[m] = occ.Right; nxtR[m] = sr; m++; }
-                    }
-                }
-
-                double[] swapL = curL; curL = nxtL; nxtL = swapL;
-                double[] swapR = curR; curR = nxtR; nxtR = swapR;
-                n = m;
-                if (n == 0) return;
+                if (y >= occ.Top - 2 && y <= occ.Bottom + 2) n = CutSegments(n, occ.Left, occ.Right);
+            }
+            for (int k = 0; k < dest.Count && n > 0; k++)
+            {
+                Platform ex = dest[k];
+                if (Math.Abs(ex.Y - y) < 11) n = CutSegments(n, ex.Left, ex.Right);
             }
 
             for (int s = 0; s < n; s++)
             {
-                double sl = curL[s];
-                double sr = curR[s];
-                if (sr - sl < minWidth) continue;
+                double sl = _segAL[s];
+                double sr = _segAR[s];
 
-                bool dup = false;
-                for (int k = 0; k < dest.Count; k++)
-                {
-                    Platform ex = dest[k];
-                    if (Math.Abs(ex.Y - y) < 11)
-                    {
-                        double overlap = Math.Min(ex.Right, sr) - Math.Max(ex.Left, sl);
-                        if (overlap > 22)
-                        {
-                            dup = true;
-                            break;
-                        }
-                    }
-                }
-                if (dup) continue;
-
-                long pid = ((long)hwnd.ToInt64() << 20) ^ ((long)Math.Round(y / 8.0) << 10) ^ (long)Math.Round(sl / 16.0);
+                // Measured from the window's own corner, so an edge keeps its id while its window is dragged
+                long pid = ((long)hwnd.ToInt64() << 21) ^ ((long)Math.Round((y - originY) / 4.0) << 11) ^ (long)Math.Round((sl - originX) / 16.0);
                 dest.Add(new Platform
                 {
                     Id = pid,
@@ -783,6 +894,29 @@ namespace CaterpillarOverlay
                     IsWindowTop = isWinTop
                 });
             }
+        }
+
+        // Cuts the range l..r out of the n pieces in _segAL/_segAR and returns how many usable pieces are left
+        private int CutSegments(int n, double l, double r)
+        {
+            int m = 0;
+            for (int s = 0; s < n; s++)
+            {
+                double sl = _segAL[s];
+                double sr = _segAR[s];
+                if (r <= sl || l >= sr)
+                {
+                    if (m < _segBL.Length) { _segBL[m] = sl; _segBR[m] = sr; m++; }
+                }
+                else
+                {
+                    if (l - sl >= MinSurface && m < _segBL.Length) { _segBL[m] = sl; _segBR[m] = l; m++; }
+                    if (sr - r >= MinSurface && m < _segBL.Length) { _segBL[m] = r; _segBR[m] = sr; m++; }
+                }
+            }
+            double[] swapL = _segAL; _segAL = _segBL; _segBL = swapL;
+            double[] swapR = _segAR; _segAR = _segBR; _segBR = swapR;
+            return m;
         }
 
         // ---------------------------------------------------------------- deep loop (controls inside windows)
@@ -816,18 +950,20 @@ namespace CaterpillarOverlay
             if (wins == null || wins.Count == 0) return;
 
             int uiaCount = 0;
+            int backgroundScans = 0;
             List<IntPtr> alive = new List<IntPtr>(8);
 
             for (int i = 0; i < wins.Count && _running && _enabled; i++)
             {
                 WinInfo w = wins[i];
-                if (w.IsTaskbar || i < 6)
-                {
-                    alive.Add(w.Hwnd);
-                    bool wantUia = w.IsTaskbar || uiaCount < 4;
-                    if (wantUia && !w.IsTaskbar) uiaCount++;
-                    RefreshInner(w, i, wantUia);
-                }
+                alive.Add(w.Hwnd);
+                bool wantUia = w.IsTaskbar || uiaCount < MaxUiaWindows;
+                bool front = w.IsTaskbar || uiaCount == 0;
+                if (wantUia && !w.IsTaskbar) uiaCount++;
+
+                // the front window is kept fresh; the ones behind it take turns, a couple in each pass
+                if (!front && backgroundScans >= BackgroundScansPerPass) continue;
+                if (RefreshInner(wins, i, front && !w.IsTaskbar, wantUia) && !front) backgroundScans++;
                 if (w.IsFullScreen && i == 0) break;
             }
 
@@ -847,6 +983,7 @@ namespace CaterpillarOverlay
                 if (dead != null)
                 {
                     for (int k = 0; k < dead.Count; k++) _inner.Remove(dead[k]);
+                    _innerVersion++;
                 }
             }
 
@@ -872,8 +1009,10 @@ namespace CaterpillarOverlay
             }
         }
 
-        private void RefreshInner(WinInfo w, int index, bool wantUia)
+        // Returns true if the window was scanned
+        private bool RefreshInner(List<WinInfo> wins, int index, bool front, bool wantUia)
         {
+            WinInfo w = wins[index];
             // A window that is being dragged or resized is left alone until it settles. Its cached
             // controls keep following it in the meantime.
             Rect prev;
@@ -884,7 +1023,7 @@ namespace CaterpillarOverlay
                          Math.Abs(prev.Width - w.Bounds.Width) > 0.5 || Math.Abs(prev.Height - w.Bounds.Height) > 0.5;
             }
             _deepLast[w.Hwnd] = w.Bounds;
-            if (moving) return;
+            if (moving) return false;
 
             InnerCache old;
             lock (_cacheLock) { _inner.TryGetValue(w.Hwnd, out old); }
@@ -892,28 +1031,52 @@ namespace CaterpillarOverlay
             int now = Environment.TickCount;
             bool stale = old == null ||
                          Math.Abs(old.Width - w.Bounds.Width) > 3 || Math.Abs(old.Height - w.Bounds.Height) > 3 ||
-                         unchecked(now - old.Stamp) > (index == 0 ? 250 : 800);
-            if (!stale) return;
+                         unchecked(now - old.Stamp) > (front ? 250 : 800);
+            if (!stale) return false;
 
-            InnerCache fresh = ScanWindowInner(w, wantUia, index == 0 || w.IsFullScreen);
+            InnerCache fresh = ScanWindowInner(wins, index, old, wantUia, front || w.IsFullScreen);
             if (fresh != null)
             {
-                lock (_cacheLock) { _inner[w.Hwnd] = fresh; }
+                if (old != null && SameSegs(old, fresh))
+                {
+                    old.Stamp = fresh.Stamp;      // nothing changed, so there is nothing to rebuild
+                }
+                else
+                {
+                    lock (_cacheLock) { _inner[w.Hwnd] = fresh; _innerVersion++; }
+                }
             }
             else if (old != null)
             {
                 old.Stamp = now;
             }
+            return true;
         }
 
-        private InnerCache ScanWindowInner(WinInfo w, bool wantUia, bool deep)
+        private static bool SameSegs(InnerCache a, InnerCache b)
         {
+            if (a.TopVisible != b.TopVisible || a.Width != b.Width || a.Height != b.Height || a.Segs.Length != b.Segs.Length) return false;
+            for (int i = 0; i < a.Segs.Length; i++)
+            {
+                RelSeg p = a.Segs[i];
+                RelSeg q = b.Segs[i];
+                if (p.L != q.L || p.R != q.R || p.Y != q.Y) return false;
+            }
+            return true;
+        }
+
+        private InnerCache ScanWindowInner(List<WinInfo> wins, int index, InnerCache old, bool wantUia, bool deep)
+        {
+            WinInfo w = wins[index];
             Rect b0;
             if (!TryGetWindowBounds(w.Hwnd, out b0)) return null;
 
-            List<RelSeg> segs = new List<RelSeg>(64);
-            if (wantUia) CollectUia(w, b0, segs, deep);
-            if (!w.IsTaskbar && _running) CollectChildWindows(w, b0, segs);
+            List<Candidate> found = new List<Candidate>(128);
+            if (wantUia) CollectUia(w, b0, found, deep);
+            if (!w.IsTaskbar && _running) CollectChildWindows(w, b0, found);
+
+            Rect[] own = _ownArt;
+            ScreenPatch shot = ScreenPatch.Capture(b0, _scaleX, _scaleY, _originX, _originY, _screenW, _screenH);
 
             // If the window moved while it was being scanned, the positions are not trustworthy
             Rect b1;
@@ -926,99 +1089,182 @@ namespace CaterpillarOverlay
             cache.Width = b0.Width;
             cache.Height = b0.Height;
             cache.Stamp = Environment.TickCount;
-            cache.Segs = segs.ToArray();
+            KeepVisible(cache, found, shot, b0, wins, index, own, old);
             return cache;
         }
 
-        private void CollectUia(WinInfo win, Rect wb, List<RelSeg> dest, bool deep)
+        // Apps report plenty of boxes nobody can see. This keeps only the edges that show up in the pixels
+        // on the screen: a visible border, or failing that the top of the text or picture inside.
+        private void KeepVisible(InnerCache cache, List<Candidate> found, ScreenPatch shot, Rect wb,
+                                 List<WinInfo> wins, int index, Rect[] own, InnerCache old)
         {
-            double sx = _scaleX;
-            double sy = _scaleY;
-            double ox = _originX;
-            double oy = _originY;
+            List<RelSeg> segs = new List<RelSeg>(64);
+            List<Rect> hidden = new List<Rect>(own);
+            for (int i = 0; i < index; i++) hidden.Add(wins[i].Bounds);
+            HashSet<Rect> done = new HashSet<Rect>();
+            List<Rect> near = new List<Rect>();
+            List<double[]> edges = new List<double[]>();
 
+            for (int i = 0; i < found.Count && segs.Count < MaxSegs; i++)
+            {
+                Rect b = found[i].Bounds;
+                Rect source = new Rect(b.Left - wb.Left, b.Top - wb.Top, b.Width, b.Height);
+                if (!done.Add(source)) continue;
+
+                if (shot == null)
+                {
+                    AddRelSeg(segs, wb, b.Left, b.Right, b.Top, source);
+                    continue;
+                }
+                // Something of ours is in front of it, so it can't be judged now: go by what was seen before
+                if (old != null && Touches(own, b) && ReuseSegs(old, source, segs)) continue;
+
+                near.Clear();
+                for (int k = 0; k < hidden.Count; k++)
+                {
+                    if (hidden[k].IntersectsWith(b)) near.Add(hidden[k]);
+                }
+                edges.Clear();
+                double l, r, y;
+                if (shot.FindLine(b, near, 3, 9, 0.6, out l, out r, out y)) edges.Add(new double[] { l, r, y });
+                if (WalkOnText && found[i].HasInk && (edges.Count == 0 || found[i].IsText))
+                    shot.FindInk(b, near, found[i].IsText ? 12 : 1, MinSurface, edges);
+                for (int k = 0; k < edges.Count; k++) AddRelSeg(segs, wb, edges[k][0], edges[k][1], edges[k][2], source);
+            }
+            cache.Segs = segs.ToArray();
+
+            if (shot != null && wins[index].Bounds.Top >= 20 && !wins[index].IsTaskbar)
+            {
+                Rect top = new Rect(wb.Left + 8, wb.Top, Math.Max(0, wb.Width - 16), 4);
+                if (old != null && Touches(own, top)) cache.TopVisible = old.TopVisible;
+                else
+                {
+                    double l, r, y;
+                    cache.TopVisible = shot.VisibleSamples(top, hidden) < 10 || shot.FindLine(top, hidden, 2, 5, 0.5, out l, out r, out y);
+                }
+            }
+        }
+
+        private static bool Touches(Rect[] rects, Rect b)
+        {
+            for (int i = 0; i < rects.Length; i++)
+            {
+                if (rects[i].IntersectsWith(b)) return true;
+            }
+            return false;
+        }
+
+        private static bool ReuseSegs(InnerCache old, Rect source, List<RelSeg> segs)
+        {
+            bool any = false;
+            for (int i = 0; i < old.Segs.Length; i++)
+            {
+                Rect o = old.Segs[i].Source;
+                if (Math.Abs(o.Left - source.Left) > 0.6 || Math.Abs(o.Top - source.Top) > 0.6 ||
+                    Math.Abs(o.Width - source.Width) > 0.6 || Math.Abs(o.Height - source.Height) > 0.6) continue;
+                segs.Add(old.Segs[i]);
+                any = true;
+            }
+            return any;
+        }
+
+        // Asks for everything needed about an element in the same call that finds it. Each separate question
+        // is a round trip to the other program, so this is several times cheaper than asking one by one.
+        private static CacheRequest MakeUiaRequest()
+        {
+            CacheRequest req = new CacheRequest();
+            req.Add(AutomationElement.IsOffscreenProperty);
+            req.Add(AutomationElement.BoundingRectangleProperty);
+            req.Add(AutomationElement.ControlTypeProperty);
+            req.TreeScope = TreeScope.Element;
+            return req;
+        }
+
+        private bool TryGetCachedBounds(AutomationElement el, out Rect dip)
+        {
+            dip = Rect.Empty;
+            Rect br = el.Cached.BoundingRectangle;
+            if (br.IsEmpty || double.IsNaN(br.Left) || double.IsInfinity(br.Left) || double.IsNaN(br.Width) || double.IsInfinity(br.Width))
+                return false;
+            dip = new Rect(br.Left / _scaleX - _originX, br.Top / _scaleY - _originY, br.Width / _scaleX, br.Height / _scaleY);
+            return true;
+        }
+
+        private void CollectUia(WinInfo win, Rect wb, List<Candidate> dest, bool deep)
+        {
             try
             {
                 AutomationElement root = AutomationElement.FromHandle(win.Hwnd);
                 if (root == null) return;
 
                 TreeWalker walker = TreeWalker.ControlViewWalker;
+                CacheRequest req = MakeUiaRequest();
                 Queue<BfsNode> q = new Queue<BfsNode>();
-                q.Enqueue(new BfsNode { El = root, Depth = 0 });
+                q.Enqueue(new BfsNode { El = root, Depth = 0, Clip = wb });
 
-                int visited = 0;
-                int maxNodes = deep ? 260 : 140;
-                int maxDepth = deep ? 14 : 8;
-                int sibLimit = deep ? 42 : 28;
+                int seen = 0;
+                int maxNodes = deep ? 900 : 400;
+                int maxDepth = deep ? 24 : 14;
+                int sibLimit = deep ? 160 : 80;
                 long timeCap = deep ? 260 : 160;
                 Stopwatch budget = Stopwatch.StartNew();
 
-                while (q.Count > 0 && visited < maxNodes && dest.Count < 150 && budget.ElapsedMilliseconds < timeCap && _running)
+                while (q.Count > 0)
                 {
                     BfsNode cur = q.Dequeue();
-                    visited++;
-
-                    if (cur.Depth > 0)
+                    try
                     {
-                        try
+                        AutomationElement child = walker.GetFirstChild(cur.El, req);
+                        for (int sib = 0; child != null && sib < sibLimit; sib++)
                         {
-                            if (!cur.El.Current.IsOffscreen)
+                            if (++seen > maxNodes || dest.Count >= 2 * MaxSegs || budget.ElapsedMilliseconds >= timeCap || !_running) return;
+
+                            Rect clip = cur.Clip;
+                            bool showsChildren = true;
+                            Rect b;
+                            if (TryGetCachedBounds(child, out b) && b.Width > 0 && b.Height > 0)
                             {
-                                Rect br = cur.El.Current.BoundingRectangle;
-                                if (!double.IsInfinity(br.Left) && !double.IsNaN(br.Left) &&
-                                    !double.IsInfinity(br.Width) && !double.IsNaN(br.Width))
+                                ControlType ct = child.Cached.ControlType;
+                                if (!child.Cached.IsOffscreen) AddUiaEdge(b, ct, wb, clip, dest);
+                                if (ct != null && ScrollingTypes.Contains(ct.Id))
                                 {
-                                    double l = br.Left / sx - ox;
-                                    double t = br.Top / sy - oy;
-                                    double r = br.Right / sx - ox;
-                                    double bt = br.Bottom / sy - oy;
-                                    double cw = r - l;
-                                    double ch = bt - t;
-
-                                    ControlType ct = cur.El.Current.ControlType;
-                                    bool typeOk = ct != null && GoodControlTypes.Contains(ct.Id);
-                                    bool tooHuge = cw > wb.Width * 0.95 && ch > wb.Height * 0.84;
-
-                                    if (typeOk && !tooHuge && cw >= 46 && ch >= 12 && t >= wb.Top && t <= wb.Bottom)
-                                    {
-                                        double cl = Math.Max(wb.Left + 2, l + 2);
-                                        double cr = Math.Min(wb.Right - 2, r - 2);
-                                        if (cr - cl >= 44)
-                                        {
-                                            RelSeg seg = new RelSeg();
-                                            seg.L = cl - wb.Left;
-                                            seg.R = cr - wb.Left;
-                                            seg.Y = t - wb.Top;
-                                            dest.Add(seg);
-                                        }
-                                    }
+                                    clip.Intersect(b);
+                                    showsChildren = !clip.IsEmpty;
                                 }
                             }
-                        }
-                        catch { }
-                    }
+                            if (showsChildren && cur.Depth + 1 < maxDepth)
+                                q.Enqueue(new BfsNode { El = child, Depth = cur.Depth + 1, Clip = clip });
 
-                    if (cur.Depth < maxDepth)
-                    {
-                        try
-                        {
-                            AutomationElement child = walker.GetFirstChild(cur.El);
-                            int siblingCap = 0;
-                            while (child != null && siblingCap < sibLimit && visited + q.Count < maxNodes + 50)
-                            {
-                                q.Enqueue(new BfsNode { El = child, Depth = cur.Depth + 1 });
-                                siblingCap++;
-                                child = walker.GetNextSibling(child);
-                            }
+                            child = walker.GetNextSibling(child, req);
                         }
-                        catch { }
                     }
+                    catch { }
                 }
             }
             catch { }
         }
 
-        private void CollectChildWindows(WinInfo win, Rect wb, List<RelSeg> dest)
+        // Keeps the top edge of a control if it is a kind worth standing on and really in view
+        private static void AddUiaEdge(Rect b, ControlType ct, Rect wb, Rect clip, List<Candidate> dest)
+        {
+            if (ct == null || !GoodControlTypes.Contains(ct.Id)) return;
+            if (b.Height < 8 || (b.Width > wb.Width * 0.95 && b.Height > wb.Height * 0.84)) return;
+            if (b.Top < clip.Top || b.Top > clip.Bottom) return;     // scrolled out of view
+            b.Intersect(clip);
+            if (b.IsEmpty || b.Width < MinSurface) return;
+            bool text = ct.Id == ControlType.Text.Id || ct.Id == ControlType.Hyperlink.Id;
+            dest.Add(new Candidate { Bounds = b, HasInk = InkTypes.Contains(ct.Id), IsText = text });
+        }
+
+        private static void AddRelSeg(List<RelSeg> dest, Rect wb, double l, double r, double y, Rect source)
+        {
+            l = Math.Max(wb.Left + 2, l);
+            r = Math.Min(wb.Right - 2, r);
+            if (r - l < MinSurface) return;
+            dest.Add(new RelSeg { L = l - wb.Left, R = r - wb.Left, Y = y - wb.Top, Source = source });
+        }
+
+        private void CollectChildWindows(WinInfo win, Rect wb, List<Candidate> dest)
         {
             double sx = _scaleX;
             double sy = _scaleY;
@@ -1028,7 +1274,7 @@ namespace CaterpillarOverlay
 
             NativeMethods.EnumChildWindows(win.Hwnd, delegate(IntPtr child, IntPtr lp)
             {
-                if (++count > 60 || dest.Count >= 160) return false;
+                if (++count > 200 || dest.Count >= 2 * MaxSegs) return false;
                 if (!NativeMethods.IsWindowVisible(child)) return true;
 
                 NativeMethods.RECT cr;
@@ -1041,21 +1287,11 @@ namespace CaterpillarOverlay
                 double cw = ri - l;
                 double chh = bt - t;
 
-                if (cw >= 48 && chh >= 14 && !(cw > wb.Width * 0.95 && chh > wb.Height * 0.85))
+                if (chh >= 14 && !(cw > wb.Width * 0.95 && chh > wb.Height * 0.85) && t >= wb.Top && t <= wb.Bottom)
                 {
-                    if (t >= wb.Top && t <= wb.Bottom)
-                    {
-                        double cl = Math.Max(wb.Left + 2, l + 2);
-                        double cx = Math.Min(wb.Right - 2, ri - 2);
-                        if (cx - cl >= 46)
-                        {
-                            RelSeg seg = new RelSeg();
-                            seg.L = cl - wb.Left;
-                            seg.R = cx - wb.Left;
-                            seg.Y = t - wb.Top;
-                            dest.Add(seg);
-                        }
-                    }
+                    Rect b = new Rect(l, t, Math.Max(0, cw), chh);
+                    b.Intersect(wb);
+                    if (!b.IsEmpty && b.Width >= MinSurface) dest.Add(new Candidate { Bounds = b });
                 }
                 return true;
             }, IntPtr.Zero);
@@ -1090,10 +1326,6 @@ namespace CaterpillarOverlay
 
         private void RefreshDesktopIcons()
         {
-            double sx = _scaleX;
-            double sy = _scaleY;
-            double ox = _originX;
-            double oy = _originY;
             double H = _screenH;
 
             IconSet newSet = new IconSet();
@@ -1108,46 +1340,33 @@ namespace CaterpillarOverlay
                     if (root != null)
                     {
                         TreeWalker walker = TreeWalker.ControlViewWalker;
-                        AutomationElement item = walker.GetFirstChild(root);
+                        CacheRequest req = MakeUiaRequest();
+                        AutomationElement item = walker.GetFirstChild(root, req);
                         Stopwatch budget = Stopwatch.StartNew();
                         int scanned = 0;
 
-                        while (item != null && scanned < 120 && list.Count < 120 && budget.ElapsedMilliseconds < 300 && _running)
+                        while (item != null && scanned < 250 && list.Count < 200 && budget.ElapsedMilliseconds < 300 && _running)
                         {
                             scanned++;
                             try
                             {
-                                if (!item.Current.IsOffscreen)
+                                Rect b;
+                                if (!item.Cached.IsOffscreen && TryGetCachedBounds(item, out b) &&
+                                    b.Width >= MinSurface + 8 && b.Width <= 260 && b.Height >= 30 && b.Height <= 220)
                                 {
-                                    Rect br = item.Current.BoundingRectangle;
-                                    if (!double.IsInfinity(br.Left) && !double.IsNaN(br.Left) &&
-                                        !double.IsInfinity(br.Width) && !double.IsNaN(br.Width))
-                                    {
-                                        double l = br.Left / sx - ox;
-                                        double t = br.Top / sy - oy;
-                                        double r = br.Right / sx - ox;
-                                        double bt = br.Bottom / sy - oy;
-                                        double cw = r - l;
-                                        double ch = bt - t;
-
-                                        if (cw >= 36 && cw <= 260 && ch >= 30 && ch <= 220)
+                                    double iconY = b.Top + 4.0;
+                                    if (iconY >= 12 && iconY <= H - 14)
                                         {
-                                            double iconY = t + 4.0;
-                                            if (iconY >= 12 && iconY <= H - 14 && (r - 4) - (l + 4) >= 34)
-                                            {
-                                                IconSeg seg = new IconSeg();
-                                                seg.L = l + 4;
-                                                seg.R = r - 4;
-                                                seg.Y = iconY;
-                                                list.Add(seg);
-                                            }
-                                        }
+                                        // the picture in the middle, not the see-through box around it
+                                        double half = Math.Min(26, 0.5 * b.Width - 4);
+                                        double mid = b.Left + 0.5 * b.Width;
+                                        list.Add(new IconSeg { L = mid - half, R = mid + half, Y = iconY });
                                     }
                                 }
                             }
                             catch { }
 
-                            try { item = walker.GetNextSibling(item); }
+                            try { item = walker.GetNextSibling(item, req); }
                             catch { break; }
                         }
                     }
@@ -1156,7 +1375,230 @@ namespace CaterpillarOverlay
             catch { }
 
             newSet.Segs = list.ToArray();
-            _iconSet = newSet;
+            if (!SameIcons(_iconSet, newSet)) _iconSet = newSet;
+        }
+
+        private static bool SameIcons(IconSet a, IconSet b)
+        {
+            if (a.ListView != b.ListView || a.Segs.Length != b.Segs.Length) return false;
+            for (int i = 0; i < a.Segs.Length; i++)
+            {
+                IconSeg p = a.Segs[i];
+                IconSeg q = b.Segs[i];
+                if (p.L != q.L || p.R != q.R || p.Y != q.Y) return false;
+            }
+            return true;
+        }
+    }
+
+    // A copy of the pixels in part of the screen, for checking which edges can really be seen.
+    // Goes in and out in overlay coordinates; works in screen pixels inside.
+    internal sealed class ScreenPatch
+    {
+        private int[] _px;
+        private int _x, _y, _w, _h;
+        private double _sx, _sy, _ox, _oy;
+
+        public static ScreenPatch Capture(Rect area, double sx, double sy, double ox, double oy, double screenW, double screenH)
+        {
+            area.Inflate(5, 5);
+            area.Intersect(new Rect(0, 0, screenW, screenH));
+            if (area.IsEmpty) return null;
+            ScreenPatch p = new ScreenPatch { _sx = sx, _sy = sy, _ox = ox, _oy = oy };
+            p._x = (int)Math.Floor((area.Left + ox) * sx);
+            p._y = (int)Math.Floor((area.Top + oy) * sy);
+            p._w = (int)Math.Floor(area.Width * sx);
+            p._h = (int)Math.Floor(area.Height * sy);
+            if (p._w < 8 || p._h < 8) return null;
+            try
+            {
+                using (Drawing.Bitmap bmp = new Drawing.Bitmap(p._w, p._h, Drawing.Imaging.PixelFormat.Format32bppRgb))
+                {
+                    using (Drawing.Graphics g = Drawing.Graphics.FromImage(bmp))
+                        g.CopyFromScreen(p._x, p._y, 0, 0, bmp.Size);
+                    Drawing.Imaging.BitmapData data = bmp.LockBits(new Drawing.Rectangle(0, 0, p._w, p._h),
+                        Drawing.Imaging.ImageLockMode.ReadOnly, Drawing.Imaging.PixelFormat.Format32bppRgb);
+                    try
+                    {
+                        p._px = new int[p._w * p._h];
+                        Marshal.Copy(data.Scan0, p._px, 0, p._px.Length);
+                    }
+                    finally { bmp.UnlockBits(data); }
+                }
+                return p;
+            }
+            catch { return null; }      // no picture (locked screen, for example): the caller does without
+        }
+
+        private int PxX(double x) { return (int)Math.Round((x + _ox) * _sx) - _x; }
+        private int PxY(double y) { return (int)Math.Round((y + _oy) * _sy) - _y; }
+        private double DipX(int x) { return (x + _x) / _sx - _ox; }
+        private double DipY(int y) { return (y + _y) / _sy - _oy; }
+
+        private static int Diff(int a, int b)
+        {
+            int r = Math.Abs(((a >> 16) & 255) - ((b >> 16) & 255));
+            int g = Math.Abs(((a >> 8) & 255) - ((b >> 8) & 255));
+            int bl = Math.Abs((a & 255) - (b & 255));
+            return Math.Max(r, Math.Max(g, bl));
+        }
+
+        // Which pixel columns of a row band are in plain view
+        private bool[] OpenColumns(int x0, int x1, double top, double bottom, List<Rect> hidden)
+        {
+            bool[] open = new bool[x1 - x0];
+            for (int i = 0; i < open.Length; i++) open[i] = true;
+            for (int k = 0; k < hidden.Count; k++)
+            {
+                Rect h = hidden[k];
+                if (h.Bottom < top || h.Top > bottom) continue;
+                int a = Math.Max(0, PxX(h.Left) - x0);
+                int b = Math.Min(open.Length, PxX(h.Right) - x0 + 1);
+                for (int i = a; i < b; i++) open[i] = false;
+            }
+            return open;
+        }
+
+        public int VisibleSamples(Rect b, List<Rect> hidden)
+        {
+            int x0 = Math.Max(0, PxX(b.Left));
+            int x1 = Math.Min(_w, PxX(b.Right));
+            if (x1 <= x0 || PxY(b.Top) < 1) return 0;
+            bool[] open = OpenColumns(x0, x1, b.Top - 3, b.Top + 3, hidden);
+            int n = 0;
+            for (int i = 0; i < open.Length; i++) if (open[i]) n++;
+            return n;
+        }
+
+        // Looks for a horizontal line or colour change along the top of b, within reach pixels of it
+        public bool FindLine(Rect b, List<Rect> hidden, int reach, int contrast, double share, out double l, out double r, out double y)
+        {
+            l = r = y = 0;
+            int x0 = Math.Max(0, PxX(b.Left));
+            int x1 = Math.Min(_w, PxX(b.Right));
+            if (x1 - x0 < 8) return false;
+            bool[] open = OpenColumns(x0, x1, b.Top - reach, b.Top + reach, hidden);
+            int step = Math.Max(1, (x1 - x0) / 160);
+            int total = 0;
+            for (int i = 0; i < open.Length; i += step) if (open[i]) total++;
+            if (total < 8) return false;
+
+            int mid = PxY(b.Top);
+            int bestHits = 0, bestRow = -1;
+            for (int d = 0; d <= 2 * reach; d++)
+            {
+                int row = mid + ((d & 1) == 0 ? -d / 2 : (d + 1) / 2);      // nearest rows first
+                if (row < 1 || row >= _h) continue;
+                int hits = 0;
+                for (int i = 0; i < open.Length; i += step)
+                {
+                    int at = row * _w + x0 + i;
+                    if (open[i] && Diff(_px[at], _px[at - _w]) >= contrast) hits++;
+                }
+                if (hits > bestHits) { bestHits = hits; bestRow = row; }
+            }
+            if (bestRow < 0 || bestHits < share * total) return false;
+
+            int first = -1, last = -1;
+            for (int i = 0; i < open.Length; i++)
+            {
+                int at = bestRow * _w + x0 + i;
+                if (!open[i] || Diff(_px[at], _px[at - _w]) < contrast) continue;
+                if (first < 0) first = i;
+                last = i;
+            }
+            l = DipX(x0 + first);
+            r = DipX(x0 + last + 1);
+            y = DipY(bestRow);
+            return true;
+        }
+
+        // Finds the tops of the lines of text (or of a picture) inside b, as { left, right, top }
+        public void FindInk(Rect b, List<Rect> hidden, int maxLines, double minWidth, List<double[]> dest)
+        {
+            const int Contrast = 40;
+            int x0 = Math.Max(0, PxX(b.Left));
+            int x1 = Math.Min(_w, PxX(b.Right));
+            int y0 = Math.Max(0, PxY(b.Top));
+            int y1 = Math.Min(_h, PxY(b.Bottom));
+            if (x1 - x0 < 8 || y1 - y0 < 5) return;
+            y1 = Math.Min(y1, y0 + 900);
+            bool[] open = OpenColumns(x0, x1, b.Top, b.Bottom, hidden);
+
+            // the most common colour in a sprinkling of pixels is the background
+            Dictionary<int, int> tally = new Dictionary<int, int>();
+            int back = 0, backCount = 0;
+            int sx = Math.Max(1, (x1 - x0) / 40);
+            int sy = Math.Max(1, (y1 - y0) / 20);
+            for (int y = y0; y < y1; y += sy)
+            {
+                for (int i = 0; i < open.Length; i += sx)
+                {
+                    if (!open[i]) continue;
+                    int c = _px[y * _w + x0 + i] & 0xFFFFFF;
+                    int n;
+                    tally.TryGetValue(c, out n);
+                    tally[c] = ++n;
+                    if (n > backCount) { backCount = n; back = c; }
+                }
+            }
+            if (backCount == 0) return;
+
+            int lines = 0;
+            int start = -1;
+            for (int y = y0; y <= y1 && lines < maxLines; y++)
+            {
+                bool ink = false;
+                for (int i = 0; y < y1 && i < open.Length; i++)
+                {
+                    if (open[i] && Diff(_px[y * _w + x0 + i], back) >= Contrast) { ink = true; break; }
+                }
+                if (ink)
+                {
+                    if (start < 0) start = y;
+                }
+                else if (start >= 0)
+                {
+                    if (y - start >= 5)      // thinner than this is an underline, not letters
+                    {
+                        AddInkRuns(x0, start, y, open, back, Contrast, minWidth, dest);
+                        lines++;
+                    }
+                    start = -1;
+                }
+            }
+        }
+
+        // Splits one line at wide gaps, so there is always something to see underfoot
+        private void AddInkRuns(int x0, int top, int bottom, bool[] open, int back, int contrast, double minWidth, List<double[]> dest)
+        {
+            int gap = (int)(24 * _sx);
+            int first = -1, last = -1, runTop = bottom;
+            for (int i = 0; i <= open.Length; i++)
+            {
+                int inkAt = -1;
+                if (i < open.Length && open[i])
+                {
+                    for (int y = top; y < bottom; y++)
+                    {
+                        if (Diff(_px[y * _w + x0 + i], back) >= contrast) { inkAt = y; break; }
+                    }
+                }
+                if (first >= 0 && (i == open.Length || (inkAt >= 0 && i - last > gap)))
+                {
+                    double l = DipX(x0 + first);
+                    double r = DipX(x0 + last + 1);
+                    if (r - l >= minWidth) dest.Add(new double[] { l, r, DipY(runTop) });
+                    first = -1;
+                    runTop = bottom;
+                }
+                if (inkAt >= 0)
+                {
+                    if (first < 0) first = i;
+                    last = i;
+                    if (inkAt < runTop) runTop = inkAt;
+                }
+            }
         }
     }
 
@@ -1563,6 +2005,12 @@ namespace CaterpillarOverlay
 
             _timer.Interval = 15;
             _timer.Tick += OnTick;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            NativeMethods.KeepTaskbarVisible(Handle);
+            base.OnHandleCreated(e);
         }
 
         protected override void Dispose(bool disposing)
@@ -2146,6 +2594,10 @@ namespace CaterpillarOverlay
         private readonly List<FoodItem> _subs = new List<FoodItem>();
         private double _appleTimer = 360;
 
+        private readonly List<Rect> _ownArt = new List<Rect>();
+        private DrinkScene _drink;
+        private int _drinksWaiting;
+
         private readonly List<Particle> _particles = new List<Particle>();
 
         private OverlayCanvas _canvas;
@@ -2175,6 +2627,7 @@ namespace CaterpillarOverlay
         private double _lastMs;
         private double _lastTopmostMs;
         private double _tickCount;
+        private TimeSpan _lastRenderingTime = TimeSpan.MinValue;
 
         private double _mouseX = -9999;
         private double _mouseY = -9999;
@@ -2207,6 +2660,7 @@ namespace CaterpillarOverlay
         private readonly Color[] _subCrumbColors;
         private readonly Color[] _appleCrumbColors;
         private readonly Color[] _sparkleGoldColors;
+        private readonly Color[] _drinkDropColors;
 
         private static readonly double[] SubBiteCutX = { 74, 50, 16, -32 };
         private static readonly double[] SubEatOffset = { 86, 74, 50, 16, -28 };
@@ -2264,6 +2718,10 @@ namespace CaterpillarOverlay
             {
                 Colors.White, Hex("#fff7b2"), Hex("#ffe680"), Hex("#ffd6f5")
             };
+            _drinkDropColors = new Color[]
+            {
+                Hex("#f0b65a"), Hex("#ead29a"), Hex("#ffcf80")
+            };
 
             BuildUI();
             InitTaskbarWidget();
@@ -2304,6 +2762,13 @@ namespace CaterpillarOverlay
                 Dispatcher.BeginInvoke(new Action(delegate { if (_enabled) SpawnSub(null); }));
             };
             cms.Items.Add(feedItem);
+
+            Forms.ToolStripMenuItem drinkItem = new Forms.ToolStripMenuItem("Embeverage");
+            drinkItem.Click += delegate(object s, EventArgs e)
+            {
+                Dispatcher.BeginInvoke(new Action(OrderDrink));
+            };
+            cms.Items.Add(drinkItem);
 
             _trayToggleItem = new Forms.ToolStripMenuItem("Turn OFF");
             _trayToggleItem.Click += delegate(object s, EventArgs e)
@@ -2496,7 +2961,7 @@ namespace CaterpillarOverlay
             _hudPanel.BorderBrush = MakeBrush("#ddb4dc");
             _hudPanel.BorderThickness = new Thickness(2);
             _hudPanel.Padding = new Thickness(10, 8, 10, 8);
-            _hudPanel.Width = 264;
+            _hudPanel.Width = 332;
             _hudPanel.Visibility = Visibility.Collapsed;
 
             StackPanel outer = new StackPanel();
@@ -2539,6 +3004,16 @@ namespace CaterpillarOverlay
                 if (_enabled) SpawnSub(null);
             };
             topRow.Children.Add(feedBtn);
+
+            Button drinkBtn = MakePillButton("Embeverage", "#ffe3b8", "#eeb765", "#5a3a10");
+            drinkBtn.Height = 28;
+            drinkBtn.Margin = new Thickness(0, 0, 5, 0);
+            drinkBtn.ToolTip = "Drop a drink (extra clicks line up more drinks)";
+            drinkBtn.Click += delegate(object s, RoutedEventArgs e)
+            {
+                OrderDrink();
+            };
+            topRow.Children.Add(drinkBtn);
 
             // Crisp, centered vector minimize icon button
             Border minBar = new Border();
@@ -2840,6 +3315,7 @@ namespace CaterpillarOverlay
         private void OnSourceInitialized(object sender, EventArgs e)
         {
             _overlayHwnd = new WindowInteropHelper(this).Handle;
+            NativeMethods.KeepTaskbarVisible(_overlayHwnd);
             int ex = NativeMethods.GetWindowLong(_overlayHwnd, NativeMethods.GWL_EXSTYLE);
             NativeMethods.SetWindowLong(_overlayHwnd, NativeMethods.GWL_EXSTYLE,
                 ex | NativeMethods.WS_EX_TOPMOST | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE);
@@ -2997,6 +3473,7 @@ namespace CaterpillarOverlay
                     _canvas.ReleaseMouseCapture();
                 }
                 ReleaseFromFood(existing);
+                if (_drink != null && _drink.Drinker == existing) _drink.Drinker = null;   // another one takes over
                 _activeByKey.Remove(key);
                 _monsterList.Remove(existing);
             }
@@ -3070,11 +3547,11 @@ namespace CaterpillarOverlay
 
         private double PickDispersedXOnPlatform(Platform p, Monster exclude)
         {
-            double bestX = Clamp(p.Left + p.Width * (0.2 + 0.6 * _rng.NextDouble()), 36, _screenW - 36);
+            double bestX = Clamp(p.Left + p.Width * (0.2 + 0.6 * _rng.NextDouble()), ScreenPad + 2, _screenW - ScreenPad - 2);
             double bestDist = -1;
             for (int k = 0; k < 4; k++)
             {
-                double cx = Clamp(p.Left + p.Width * (0.15 + 0.7 * _rng.NextDouble()), 36, _screenW - 36);
+                double cx = Clamp(p.Left + p.Width * (0.15 + 0.7 * _rng.NextDouble()), ScreenPad + 2, _screenW - ScreenPad - 2);
                 double md = MinDistToOtherMonsters(cx, p.Y, exclude);
                 if (md > bestDist) { bestDist = md; bestX = cx; }
             }
@@ -3173,7 +3650,7 @@ namespace CaterpillarOverlay
             _dragLy = pt.Y;
             _dragLastMs = now;
 
-            _dragMonster.X = Clamp(pt.X + _dragOx, 34, _screenW - 34);
+            _dragMonster.X = Clamp(pt.X + _dragOx, ScreenPad, _screenW - ScreenPad);
             _dragMonster.Y = Clamp(pt.Y + _dragOy, 54, _screenH - 4);
         }
 
@@ -3312,7 +3789,7 @@ namespace CaterpillarOverlay
 
         private void FinishSub(FoodItem food)
         {
-            SpawnCrumbs(food.X, food.Y - 14, 12, true);
+            SpawnCrumbs(food.X, food.Y - 14, 12, _subCrumbColors);
             _subs.Remove(food);
             for (int i = 0; i < food.Eaters.Count; i++)
             {
@@ -3352,7 +3829,7 @@ namespace CaterpillarOverlay
         private double GetFleeJumpBoost(Monster m)
         {
             if (!_mouseActive || !m.Has(TraitFlags.FleesMouse)) return 1.0;
-            double fleeRadius = m.Has(TraitFlags.CursorBuddy) ? 110.0 : 140.0;
+            double fleeRadius = FleeRadius(m);
             double dist = Hypot(m.X - _mouseX, (m.Y - 22 * m.SizeScale) - _mouseY);
             return 1.0 + 0.55 * (GetFleeBoost(dist, fleeRadius) - 1.0);
         }
@@ -3456,6 +3933,14 @@ namespace CaterpillarOverlay
 
         private void OnCompositionRendering(object sender, EventArgs e)
         {
+            // WPF can raise this more than once for the same frame; one update and redraw is enough
+            RenderingEventArgs re = e as RenderingEventArgs;
+            if (re != null)
+            {
+                if (re.RenderingTime == _lastRenderingTime) return;
+                _lastRenderingTime = re.RenderingTime;
+            }
+
             double now = _clock.Elapsed.TotalMilliseconds;
             if (now - _lastTopmostMs > 450 && _overlayHwnd != IntPtr.Zero)
             {
@@ -3492,6 +3977,7 @@ namespace CaterpillarOverlay
 
             UpdateSubs(d);
             UpdateApple(d);
+            UpdateDrink(d);
 
             for (int i = 0; i < _monsterList.Count; i++)
             {
@@ -3499,7 +3985,41 @@ namespace CaterpillarOverlay
             }
 
             UpdateParticles(d);
+            ReportOwnArt();
             _canvas.InvalidateVisual();
+        }
+
+        // Generous boxes around everything the overlay draws; the scanner ignores the screen under them
+        private void ReportOwnArt()
+        {
+            _ownArt.Clear();
+            for (int i = 0; i < _monsterList.Count; i++)
+            {
+                Monster m = _monsterList[i];
+                double reach = 64 * m.SizeScale + 2 * Math.Max(Math.Abs(m.Vx), Math.Abs(m.Vy));
+                _ownArt.Add(new Rect(m.X - reach, m.Y - reach - 6, 2 * reach, reach + 6 + (m.State == "jump" || m.State == "drag" ? reach : 10)));
+            }
+            for (int i = 0; i < _subs.Count; i++)
+            {
+                double drop = 10 + 2 * _subs[i].Vy;
+                _ownArt.Add(new Rect(_subs[i].X - 116, _subs[i].Y - 56 - drop, 232, 66 + 2 * drop));
+            }
+            if (_apple != null) _ownArt.Add(new Rect(_apple.X - 24, _apple.Y - 34, 48, 42));
+            if (_drink != null)
+            {
+                _ownArt.Add(new Rect(_drink.X - 32, _drink.Y - 110, 64, 146));
+                if (_drink.RampOut)
+                {
+                    double far = _drink.RampX + _drink.Side * (RampLen * DrinkScale + 6);
+                    _ownArt.Add(new Rect(Math.Min(_drink.RampX, far) - 6, _drink.Y - 60, Math.Abs(far - _drink.RampX) + 12, 68));
+                }
+            }
+            if (_hudPanel.Visibility == Visibility.Visible)
+            {
+                Point p = _hudPanel.TranslatePoint(new Point(0, 0), this);
+                _ownArt.Add(new Rect(p.X - 4, p.Y - 4, _hudPanel.ActualWidth + 8, _hudPanel.ActualHeight + 8));
+            }
+            _scanner.SetOwnArt(_ownArt.ToArray());
         }
 
         private Platform RefreshPlatform(Platform oldPlat)
@@ -3593,7 +4113,7 @@ namespace CaterpillarOverlay
                                 sub.Falling = false;
                                 sub.Vy = 0;
                                 sub.Sy = 0.72;
-                                SpawnCrumbs(sub.X, sub.Y, 6, true);
+                                SpawnCrumbs(sub.X, sub.Y, 6, _subCrumbColors);
                                 ResetAllFoodTrackers();
                             }
                         }
@@ -3609,7 +4129,7 @@ namespace CaterpillarOverlay
                         sub.Falling = false;
                         sub.Vy = 0;
                         sub.Sy = 0.72;
-                        SpawnCrumbs(sub.X, sub.Y, 6, true);
+                        SpawnCrumbs(sub.X, sub.Y, 6, _subCrumbColors);
                         ResetAllFoodTrackers();
                     }
                 }
@@ -3808,6 +4328,441 @@ namespace CaterpillarOverlay
             ResetAllFoodTrackers();
         }
 
+        // ==================== EMBEVERAGE: THE DRINK AND ITS RAMP ====================
+
+        // Sizes are in art units (multiply by DrinkScale for pixels). Everything is measured outwards
+        // from the glass towards the side the ramp is on.
+        private const double DrinkScale = 1.08;
+        private const double StrawTipX = 18, StrawTipY = 50;
+        private const double RampGap = 19;             // glass centre to the upright face of the ramp
+        private const double RampLen = 146;
+        // Hand-drawn outline of the ramp top: distance from the upright face, and height as a share of RampH
+        private static readonly double[] RampTopX = { 0, 16, 36, 52, 73, 96, 112, 128, 143, RampLen };
+        private static readonly double[] RampTopY = { 0.98, 1.0, 0.975, 0.995, 1.01, 0.77, 0.60, 0.37, 0.07, 0 };
+        private const double SipMouthX = 32.8, SipMouthY = 22;   // mouth position on a sipping caterpillar
+        private const int MaxDrinksWaiting = 5;
+        private const double DrinkNapChance = 0.002;   // per frame at 60 a second, once a sleepy one is due a nap
+        private const double ScreenPad = 42;           // half a caterpillar: keeps all of it on the screen
+
+        private void OrderDrink()
+        {
+            if (_enabled && _drinksWaiting < MaxDrinksWaiting) _drinksWaiting++;
+        }
+
+        private void StartDrink()
+        {
+            // stay clear of the menu when it is open, because it would hide the whole thing
+            int side = _rng.NextDouble() < 0.5 ? -1 : 1;
+            if (_menuVisible) side = _screenW - _hudRight - 0.5 * _hudPanel.ActualWidth > 0.5 * _screenW ? -1 : 1;
+
+            double fromEdge = Math.Min(0.45 * _screenW, 240 + 180 * _rng.NextDouble());
+            _drink = new DrinkScene
+            {
+                Side = side,
+                X = side > 0 ? _screenW - fromEdge : fromEdge,
+                Y = -20,
+                Vy = 1.6
+            };
+            _drink.Ground = FindDrinkGround(side);
+            _drink.GroundY = DrinkGroundTarget(_drink);
+        }
+
+        // The glass needs a surface that runs right up to the screen edge: the taskbar, or else the floor (null)
+        private Platform FindDrinkGround(int side)
+        {
+            Platform best = null;
+            for (int i = 0; i < _platforms.Count; i++)
+            {
+                Platform p = _platforms[i];
+                if (p.Y < 0.8 * _screenH || p.Width < 0.5 * _screenW) continue;
+                if (side < 0 ? p.Left > 12 : p.Right < _screenW - 12) continue;
+                if (best == null || p.Width > best.Width) best = p;
+            }
+            return best;
+        }
+
+        private double DrinkGroundTarget(DrinkScene s) { return s.Ground != null ? s.Ground.Y : _screenH - 4; }
+
+        private Monster FindDrinker(DrinkScene s)
+        {
+            Monster best = null;
+            double bestScore = 1e9;
+            for (int i = 0; i < _monsterList.Count; i++)
+            {
+                Monster m = _monsterList[i];
+                if (m.State == "drag") continue;
+                double score = Hypot(m.X - s.X, m.Y - s.Y);
+                if (m.State == "eat" || m.State == "sleep" || m.State == "cry") score += 3000;   // busy ones only if they must
+                if (score < bestScore) { bestScore = score; best = m; }
+            }
+            return best;
+        }
+
+        // Height of the ramp at x, 0 when x is not on it
+        private static double RampHeightAt(DrinkScene s, double x)
+        {
+            double q = (x - s.RampX) * s.Side / DrinkScale;
+            if (q < 0 || q >= RampLen) return 0;
+            int i = 1;
+            while (q > RampTopX[i]) i++;
+            double f = (q - RampTopX[i - 1]) / (RampTopX[i] - RampTopX[i - 1]);
+            return s.RampH * (RampTopY[i - 1] + (RampTopY[i] - RampTopY[i - 1]) * f);
+        }
+
+        private void UpdateDrink(double d)
+        {
+            if (_drink == null)
+            {
+                if (_drinksWaiting == 0) return;
+                _drinksWaiting--;
+                StartDrink();
+            }
+
+            DrinkScene s = _drink;
+            s.MoveSpd = 0;
+            s.Sy += (1.0 - s.Sy) * Math.Min(1.0, 0.2 * d);
+
+            Platform ground = RefreshPlatform(s.Ground);
+            s.Ground = ground ?? FindDrinkGround(s.Side);
+            s.GroundY += (DrinkGroundTarget(s) - s.GroundY) * Math.Min(1.0, 0.3 * d);
+
+            if (s.Phase == DrinkPhase.Falling)
+            {
+                s.Vy = Math.Min(13.0, s.Vy + 0.46 * d);
+                s.Y += s.Vy * d;
+                if (s.Y < s.GroundY) return;
+                s.Y = s.GroundY;
+                s.Sy = 0.82;
+                SpawnCrumbs(s.X, s.Y - 50 * DrinkScale, s.Vy > 5 ? 8 : 3, _drinkDropColors);
+                if (s.Vy > 5) { s.Vy *= -0.3; return; }
+                s.Phase = DrinkPhase.Fetch;
+            }
+            s.Y = s.GroundY;
+
+            // anyone asleep where the ramp is gets woken up
+            for (int i = 0; i < _monsterList.Count; i++)
+            {
+                Monster o = _monsterList[i];
+                if (o.State != "sleep" || !TouchesRamp(o)) continue;
+                o.State = "walk";
+                o.Mood = "happy";
+                o.Timer = 40;
+                o.SleepCd = 240;
+            }
+
+            if (s.Drinker == null)
+            {
+                s.Engaged = false;
+                s.Drinker = FindDrinker(s);
+                if (s.Drinker == null) return;     // nobody about: the drink waits
+            }
+
+            Monster m = s.Drinker;
+            double ms = 1.08 * m.SizeScale;
+
+            // the flat top is just high enough for this caterpillar's mouth to meet the straw
+            double rampH = StrawTipY - SipMouthY * ms / DrinkScale;
+            s.RampH = s.RampOut ? s.RampH + (rampH - s.RampH) * Math.Min(1.0, 0.1 * d) : rampH;
+
+            if (m.State != "drink" && !TryStartDrinking(s, m, d)) return;
+            if (TraitInterrupts(s, m, d)) return;
+            UpdateDrinker(s, m, ms, d);
+        }
+
+        // Brings the drinker (back) to the drink once it is free, and takes over from its normal behaviour there.
+        // The scene itself remembers how far things got, so it carries on from where it stopped.
+        private bool TryStartDrinking(DrinkScene s, Monster m, double d)
+        {
+            bool shy = m.Has(TraitFlags.FleesMouse);
+            if (s.Napping)
+            {
+                if (m.State == "sleep" && !(shy && CursorDistance(m) < FleeRadius(m))) return false;
+                s.Napping = false;
+                if (m.State == "sleep" || m.State == "idle" || m.State == "walk")
+                {
+                    m.State = "drink";      // woke up where it was
+                    return true;
+                }
+            }
+
+            s.Engaged = false;
+            if (m.State == "drag" || m.State == "jump" || m.State == "cry" || m.State == "sleep") return false;
+            if (shy && m.FearT > 0) return false;
+            if (s.BreakT > 0) { s.BreakT -= d; return false; }
+
+            ReleaseFromFood(m);
+            if (Math.Abs(m.Y - s.GroundY) > 110)
+            {
+                LaunchJump(m, s.Ground ?? MakeFloorPlatform(), m.X, s.GroundY, m.Has(TraitFlags.Bouncy));
+                return false;
+            }
+            m.State = "drink";
+            m.Mood = "pleased";
+            m.Plat = null;
+            m.Target = null;
+            m.RouteHop = null;
+            m.LookDown = false;
+            m.FearT = 0;
+            return true;
+        }
+
+        private bool TouchesRamp(Monster m)
+        {
+            if (_drink == null || !_drink.RampOut || m.Y < _drink.GroundY - 60) return false;
+            double q = (m.X - _drink.RampX) * _drink.Side;       // distance outwards from the upright face
+            double body = 40 * 1.08 * m.SizeScale;
+            return q > -body && q < RampLen * DrinkScale + body;
+        }
+
+        private static double FleeRadius(Monster m) { return m.Has(TraitFlags.CursorBuddy) ? 110.0 : 140.0; }
+
+        private double CursorDistance(Monster m)
+        {
+            return _mouseActive ? Hypot(m.X - _mouseX, (m.Y - 22 * m.SizeScale) - _mouseY) : 1e9;
+        }
+
+        // A drinking caterpillar is still itself: shy ones bolt from the cursor, sleepy ones doze off, clumsy
+        // ones fall off the ramp and cursor lovers nip off for a visit. Returns true if it stopped what it was doing.
+        private bool TraitInterrupts(DrinkScene s, Monster m, double d)
+        {
+            if (s.Phase == DrinkPhase.Hop || m.X < ScreenPad || m.X > _screenW - ScreenPad) return false;
+
+            if (m.Has(TraitFlags.FleesMouse) && CursorDistance(m) < FleeRadius(m))
+            {
+                LeaveDrink(s, m, m.X + (m.X >= _mouseX ? 90 : -90));
+                m.FearT = 26;
+                m.Mood = "meh";
+                return true;
+            }
+
+            // no likelier than on any other walk, and never on or against the ramp
+            if (m.Has(TraitFlags.Sleepy) && m.SleepCd <= 0 && !TouchesRamp(m) && _rng.NextDouble() < DrinkNapChance * d)
+            {
+                s.Napping = true;
+                StartNap(m);
+                return true;
+            }
+
+            if (m.Has(TraitFlags.Clumsy) && !s.Tripped && s.Phase == DrinkPhase.Climb && s.Engaged &&
+                RampHeightAt(s, m.X) > 0.6 * s.RampH && _rng.NextDouble() < 0.03 * d)
+            {
+                s.Tripped = true;
+                s.Engaged = false;
+                TripOffLedge(m);
+                return true;
+            }
+
+            if (m.Has(TraitFlags.CursorBuddy) && s.Phase == DrinkPhase.Sip && s.Breaks < 2 && _mouseActive &&
+                s.Level < 0.7 - 0.35 * s.Breaks && s.Level > 0 && CursorDistance(m) > 280)
+            {
+                s.Breaks++;
+                s.BreakT = 240;
+                LeaveDrink(s, m, m.X + (_mouseX >= m.X ? 60 : -60));
+                return true;
+            }
+            return false;
+        }
+
+        // Hands the drinker back to its normal behaviour, hopping down first if it is up on the ramp
+        private void LeaveDrink(DrinkScene s, Monster m, double x)
+        {
+            s.Engaged = false;
+            m.Rot = 0;
+            if (s.GroundY - m.Y > 6)
+            {
+                LaunchJump(m, s.Ground ?? MakeFloorPlatform(), x, s.GroundY, false);
+                return;
+            }
+            m.State = "walk";
+            m.Timer = 45;
+            m.Plat = s.Ground;
+        }
+
+        private void UpdateDrinker(DrinkScene s, Monster m, double ms, double d)
+        {
+            int side = s.Side;
+            double edge = side > 0 ? _screenW : 0;
+            double pace = GetWalkMultiplier(m, true);
+            double pushSpd = 1.35 * pace;
+            double behindRamp = side * (RampLen * DrinkScale + 20 * ms);   // from the ramp face to a caterpillar pushing it
+            double tilt = 0;
+            bool onRamp = false;
+
+            m.Mood = "pleased";
+            m.FeetOnFloor = false;
+
+            switch (s.Phase)
+            {
+                case DrinkPhase.Fetch:
+                    s.RampX = edge + side * 12;
+                    if (!WalkDrinker(s, m, s.RampX + behindRamp, pace, d)) break;
+                    s.T += d;
+                    if (s.T > 20) SetDrinkPhase(s, DrinkPhase.PushRamp, true);
+                    break;
+
+                case DrinkPhase.PushRamp:
+                    s.RampOut = true;
+                    if (!s.Engaged)
+                    {
+                        s.Engaged = WalkDrinker(s, m, s.RampX + behindRamp, pace, d);
+                        break;
+                    }
+                    double restX = s.X + side * RampGap * DrinkScale;
+                    double left = Math.Abs(restX - s.RampX);
+                    s.MoveSpd = pushSpd;
+                    s.RampX -= side * Math.Min(left, pushSpd * d);
+                    m.X = s.RampX + behindRamp;
+                    m.Dir = -side;
+                    tilt = -side * 0.13;                       // head down, shoving
+                    m.FeetOnFloor = true;
+                    if (left <= pushSpd * d)
+                    {
+                        s.Sy = 0.95;
+                        SetDrinkPhase(s, DrinkPhase.Climb, true);
+                    }
+                    break;
+
+                case DrinkPhase.Climb:
+                    if (!s.Engaged)
+                    {
+                        s.Engaged = WalkDrinker(s, m, s.RampX + behindRamp, pace, d);
+                        break;
+                    }
+                    onRamp = true;
+                    if (WalkDrinker(s, m, s.X + side * (StrawTipX * DrinkScale + SipMouthX * ms), (m.Has(TraitFlags.Climber) ? 1.2 : 0.7) * pace, d))
+                        SetDrinkPhase(s, DrinkPhase.Sip, true);
+                    break;
+
+                case DrinkPhase.Sip:
+                    if (!s.Engaged) { SetDrinkPhase(s, DrinkPhase.Climb, false); break; }
+                    onRamp = true;
+                    m.Dir = -side;
+                    if (s.Level > 0)
+                    {
+                        m.Mood = "sip";
+                        double gulp = 1.0 + 0.8 * Math.Sin(0.2 * _tickCount);
+                        s.Level = Math.Max(0, s.Level - gulp * d / (m.Has(TraitFlags.Foodie) ? 190.0 : 280.0));
+                        m.Sy = 1.0 + 0.03 * Math.Sin(0.2 * _tickCount);
+                        break;
+                    }
+                    s.T += d;                                  // a moment to enjoy it, or to cry that it is gone
+                    bool upset = m.Has(TraitFlags.Crybaby);
+                    if (upset)
+                    {
+                        m.Mood = "sad";
+                        m.TearCd -= d;
+                        if (m.TearCd <= 0) SpawnTear(m);
+                    }
+                    if (s.T > (upset ? 130 : 45))
+                    {
+                        m.Sy = 1.16;
+                        SetDrinkPhase(s, DrinkPhase.Hop, true);
+                    }
+                    break;
+
+                case DrinkPhase.Hop:
+                    if (!s.Engaged) { SetDrinkPhase(s, DrinkPhase.PushRampAway, false); break; }
+                    bool floaty = m.Has(TraitFlags.CloudHopper);
+                    s.T += d / (floaty ? 95.0 : m.Has(TraitFlags.Zoomy) ? 36.0 : m.Has(TraitFlags.Slow) ? 70.0 : 48.0);
+                    double t = Math.Min(1.0, s.T);
+                    double fromX = side * (StrawTipX * DrinkScale + SipMouthX * ms);
+                    m.X = s.X + fromX + (-side * 76 - fromX) * t;
+                    m.Y = s.GroundY - s.RampH * DrinkScale * (1 - t) - (floaty ? 460 : 300) * t * (1 - t);
+                    m.Rot = 0;
+                    if (t >= 1.0)
+                    {
+                        m.Sy = 0.78;
+                        SetDrinkPhase(s, DrinkPhase.PushRampAway, false);
+                        if (m.Has(TraitFlags.Bouncy))
+                            LaunchJump(m, s.Ground ?? MakeFloorPlatform(), m.X - side * 24, s.GroundY, true);
+                    }
+                    return;
+
+                case DrinkPhase.PushRampAway:
+                    double faceX = -side * 36.5 * ms;          // head against the upright face
+                    if (!s.Engaged)
+                    {
+                        s.Engaged = WalkDrinker(s, m, s.RampX + faceX, pace, d);
+                        break;
+                    }
+                    s.MoveSpd = pushSpd;
+                    s.RampX += side * pushSpd * d;
+                    m.X = StayInView(s.RampX + faceX, ms);
+                    m.Dir = side;
+                    tilt = side * 0.08;
+                    m.FeetOnFloor = true;
+                    if ((s.RampX - edge) * side > 4)
+                    {
+                        s.RampOut = false;
+                        SetDrinkPhase(s, DrinkPhase.PushOut, false);
+                    }
+                    break;
+
+                case DrinkPhase.PushOut:
+                    double pushX = -side * (12 * DrinkScale + 36.5 * ms);
+                    if (!s.Engaged)
+                    {
+                        s.Engaged = WalkDrinker(s, m, s.X + pushX, pace, d);
+                        break;
+                    }
+                    s.MoveSpd = pushSpd;
+                    s.X += side * pushSpd * d;
+                    m.X = StayInView(s.X + pushX, ms);
+                    m.Dir = side;
+                    if ((s.X - edge) * side > 24 * DrinkScale)
+                    {
+                        _drink = null;
+                        m.State = "idle";
+                        m.Timer = 55;
+                        m.Rot = 0;
+                        m.Plat = s.Ground;
+                        m.Y = DrinkGroundTarget(s);
+                        return;
+                    }
+                    break;
+            }
+
+            // stand on whatever is underfoot, leaning with the slope
+            double y = s.GroundY;
+            if (onRamp)
+            {
+                double reach = 26 * ms;
+                double hl = RampHeightAt(s, m.X - reach);
+                double hr = RampHeightAt(s, m.X + reach);
+                y -= Math.Max(0.5 * (hl + hr), RampHeightAt(s, m.X)) * DrinkScale;
+                tilt = Math.Atan2((hl - hr) * DrinkScale, 2 * reach);
+            }
+            double ease = Math.Min(1.0, 0.35 * d);
+            m.Y += (y - m.Y) * ease;
+            m.Rot += (tilt - m.Rot) * ease;
+        }
+
+        // The last shove sends things over the edge; the caterpillar itself stops with its whole body on the screen
+        private double StayInView(double x, double ms)
+        {
+            return Clamp(x, 42 * ms, _screenW - 42 * ms);
+        }
+
+        private static void SetDrinkPhase(DrinkScene s, DrinkPhase phase, bool engaged)
+        {
+            s.Phase = phase;
+            s.Engaged = engaged;
+            s.T = 0;
+        }
+
+        // Walks the drinker towards x (which may be off the screen), hurrying when it is far; true once it is there
+        private static bool WalkDrinker(DrinkScene s, Monster m, double x, double pace, double d)
+        {
+            double dx = x - m.X;
+            double dist = Math.Abs(dx);
+            if (dist < 0.5) return true;
+            m.Dir = dx > 0 ? 1 : -1;
+            s.MoveSpd = 1.8 * pace * Clamp(dist / 300.0, 1.0, 2.4);
+            double step = s.MoveSpd * d;
+            m.X = step >= dist ? x : m.X + m.Dir * step;
+            return step >= dist;
+        }
+
         private void ResetAllFoodTrackers()
         {
             for (int i = 0; i < _monsterList.Count; i++)
@@ -3864,7 +4819,7 @@ namespace CaterpillarOverlay
             if (m.SparkleCd > 0) return;
 
             bool activeMove = (m.State == "jump" || m.State == "drag");
-            bool walking = (m.State == "walk");
+            bool walking = (m.State == "walk" || m.State == "drink");
             m.SparkleCd = activeMove ? 2.6 : (walking ? 5.2 : 13.0);
 
             int count = activeMove ? 2 : 1;
@@ -3908,11 +4863,18 @@ namespace CaterpillarOverlay
 
             m.Sy += (1.0 - m.Sy) * Math.Min(1.0, 0.18 * d);
 
+            if (m.State == "drink")
+            {
+                // UpdateDrink moves it; only its legs are left to do here
+                AnimateLegs(m, d, _drink != null ? _drink.MoveSpd : 0);
+                return;
+            }
+
             double mdx = m.X - _mouseX;
             double mdy = (m.Y - 22 * m.SizeScale) - _mouseY;
             double mdist = _mouseActive ? Hypot(mdx, mdy) : 1e9;
 
-            double fleeRadius = m.Has(TraitFlags.CursorBuddy) ? 110.0 : 140.0;
+            double fleeRadius = FleeRadius(m);
             double followMinDist = m.Has(TraitFlags.FleesMouse) ? 200.0 : 95.0;
 
             if (m.Has(TraitFlags.FleesMouse) && m.State != "drag")
@@ -4079,7 +5041,7 @@ namespace CaterpillarOverlay
                             if (sd > 0) { if (food.Bites < b + 1) food.Bites = b + 1; }
                             else if (food.BitesL < b + 1) food.BitesL = b + 1;
                             m.Sy = m.Has(TraitFlags.Foodie) ? 0.82 : 0.88;
-                            SpawnCrumbs(food.X + sd * SubBiteCutX[b], food.Y - 16, 7, true);
+                            SpawnCrumbs(food.X + sd * SubBiteCutX[b], food.Y - 16, 7, _subCrumbColors);
                             if (SubRemaining(food) <= SubMinRemaining) finished = true;
                         }
                     }
@@ -4115,17 +5077,17 @@ namespace CaterpillarOverlay
                     {
                         food.Bites = 1;
                         m.Sy = 0.9;
-                        SpawnCrumbs(food.X, food.Y, 5, false);
+                        SpawnCrumbs(food.X, food.Y, 5, _appleCrumbColors);
                     }
                     else if (prevT < 115 && m.EatT >= 115)
                     {
                         food.Bites = 2;
                         m.Sy = 0.9;
-                        SpawnCrumbs(food.X, food.Y, 5, false);
+                        SpawnCrumbs(food.X, food.Y, 5, _appleCrumbColors);
                     }
                     else if (m.EatT >= 185)
                     {
-                        SpawnCrumbs(food.X, food.Y, 7, false);
+                        SpawnCrumbs(food.X, food.Y, 7, _appleCrumbColors);
                         _apple = null;
                         ResetAllFoodTrackers();
                         _appleTimer = 2400 + _rng.Next(2000);
@@ -4163,7 +5125,7 @@ namespace CaterpillarOverlay
                         m.Y = plat.Y;
                         double margin = Math.Min(22, 0.32 * plat.Width);
                         bool atEdge = (fd == -1 && m.X <= plat.Left + margin) || (fd == 1 && m.X >= plat.Right - margin);
-                        bool atWall = (fd == -1 && m.X <= 34) || (fd == 1 && m.X >= _screenW - 34);
+                        bool atWall = (fd == -1 && m.X <= ScreenPad) || (fd == 1 && m.X >= _screenW - ScreenPad);
                         Platform adj = atEdge ? FindAdjacentPlatform(plat, fd) : null;
                         if (adj != null)
                         {
@@ -4178,7 +5140,7 @@ namespace CaterpillarOverlay
                             {
                                 if (atWall)
                                 {
-                                    m.X = Clamp(m.X, 34, _screenW - 34);
+                                    m.X = Clamp(m.X, ScreenPad, _screenW - ScreenPad);
                                 }
                                 else
                                 {
@@ -4203,9 +5165,9 @@ namespace CaterpillarOverlay
                     else
                     {
                         m.Y = _screenH - 4;
-                        if (m.X <= 36 || m.X >= _screenW - 36 || (mdist < 90 && _platforms.Count > 0))
+                        if (m.X <= ScreenPad + 2 || m.X >= _screenW - ScreenPad - 2 || (mdist < 90 && _platforms.Count > 0))
                         {
-                            m.X = Clamp(m.X, 34, _screenW - 34);
+                            m.X = Clamp(m.X, ScreenPad, _screenW - ScreenPad);
                             TryRandomJump(m, true, true);
                         }
                     }
@@ -4470,8 +5432,8 @@ namespace CaterpillarOverlay
                 m.X += m.Vx * d;
                 m.Y += m.Vy * d;
 
-                if (m.X < 34) { m.X = 34; m.Vx = 0.6 * Math.Abs(m.Vx); m.Dir = 1; }
-                if (m.X > _screenW - 34) { m.X = _screenW - 34; m.Vx = -0.6 * Math.Abs(m.Vx); m.Dir = -1; }
+                if (m.X < ScreenPad) { m.X = ScreenPad; m.Vx = 0.6 * Math.Abs(m.Vx); m.Dir = 1; }
+                if (m.X > _screenW - ScreenPad) { m.X = _screenW - ScreenPad; m.Vx = -0.6 * Math.Abs(m.Vx); m.Dir = -1; }
 
                 if (m.Trip) m.Rot += (m.Has(TraitFlags.CloudHopper) ? 0.08 : 0.14) * m.Dir * d;
                 else m.Rot *= Math.Pow(0.85, d);
@@ -4491,20 +5453,21 @@ namespace CaterpillarOverlay
 
                     if (!landed)
                     {
+                        Platform hit = null;     // the first edge it falls onto, when it passes several in one step
                         for (int i = 0; i < _platforms.Count; i++)
                         {
                             Platform p = _platforms[i];
                             if (p.Id == m.FromPlatId && m.AirT < 14) continue;
                             if (m.Target != null && !m.Trip && p.Id != m.Target.Id && m.Y < m.Target.Y - 16) continue;
-                            if (m.X >= p.Left && m.X <= p.Right && prevY <= p.Y + 10 && m.Y >= p.Y - 2)
-                            {
-                                double fallThreshold = m.Has(TraitFlags.Crybaby) ? 75.0 : 155.0;
-                                double vyThreshold = m.Has(TraitFlags.Crybaby) ? 7.5 : 11.5;
-                                bool hard = !m.IsBounceHop && (m.Trip || (m.Target == null && m.Y - m.FallStartY > fallThreshold && m.Vy > vyThreshold));
-                                LandOnPlatform(m, p, hard, food);
-                                landed = true;
-                                break;
-                            }
+                            if (hit != null && p.Y >= hit.Y) continue;
+                            if (m.X >= p.Left && m.X <= p.Right && prevY <= p.Y + 10 && m.Y >= p.Y - 2) hit = p;
+                        }
+                        if (hit != null)
+                        {
+                            double fallThreshold = m.Has(TraitFlags.Crybaby) ? 75.0 : 155.0;
+                            double vyThreshold = m.Has(TraitFlags.Crybaby) ? 7.5 : 11.5;
+                            bool hard = !m.IsBounceHop && (m.Trip || (m.Target == null && m.Y - m.FallStartY > fallThreshold && m.Vy > vyThreshold));
+                            LandOnPlatform(m, hit, hard, food);
                         }
                     }
                 }
@@ -4567,20 +5530,7 @@ namespace CaterpillarOverlay
                 m.TearCd -= d;
                 if (m.TearCd <= 0)
                 {
-                    m.TearCd = m.Has(TraitFlags.Crybaby) ? (2.5 + _rng.Next(3)) : (5 + _rng.Next(5));
-                    double sc = m.SizeScale;
-                    double tx = m.X + (m.Dir == -1 ? -30 : 30) * sc + (10 * _rng.NextDouble() - 5);
-                    _particles.Add(new Particle
-                    {
-                        Kind = 0,
-                        X = tx,
-                        Y = m.Y - 33 * sc,
-                        Gy = m.Y - 1,
-                        Vx = (m.Dir == -1 ? -1 : 1) * (0.7 + 1.3 * _rng.NextDouble()) + (_rng.NextDouble() - 0.5),
-                        Vy = -1.3 - 1.4 * _rng.NextDouble(),
-                        Life = 45,
-                        MaxLife = 45
-                    });
+                    SpawnTear(m);
                 }
                 if (m.Timer <= 0)
                 {
@@ -4594,6 +5544,29 @@ namespace CaterpillarOverlay
                 }
             }
 
+            AnimateLegs(m, d, moveSpd);
+        }
+
+        private void SpawnTear(Monster m)
+        {
+            m.TearCd = m.Has(TraitFlags.Crybaby) ? (2.5 + _rng.Next(3)) : (5 + _rng.Next(5));
+            double sc = m.SizeScale;
+            double tx = m.X + (m.Dir == -1 ? -30 : 30) * sc + (10 * _rng.NextDouble() - 5);
+            _particles.Add(new Particle
+            {
+                Kind = 0,
+                X = tx,
+                Y = m.Y - 33 * sc,
+                Gy = m.Y - 1,
+                Vx = (m.Dir == -1 ? -1 : 1) * (0.7 + 1.3 * _rng.NextDouble()) + (_rng.NextDouble() - 0.5),
+                Vy = -1.3 - 1.4 * _rng.NextDouble(),
+                Life = 45,
+                MaxLife = 45
+            });
+        }
+
+        private static void AnimateLegs(Monster m, double d, double moveSpd)
+        {
             double legCadence = m.Has(TraitFlags.Child) ? 1.25 : 1.0;
             for (int i = 0; i < 11; i++)
             {
@@ -4605,7 +5578,7 @@ namespace CaterpillarOverlay
                     leg.Dx = 3.8 * Math.Sin(6.283 * leg.Ph);
                     leg.Lift = 3.2 * Math.Abs(Math.Cos(6.283 * leg.Ph));
                 }
-                else if (m.State == "walk" || (m.State == "eat" && moveSpd > 0))
+                else if (m.State == "walk" || ((m.State == "eat" || m.State == "drink") && moveSpd > 0))
                 {
                     leg.Ph += 0.045 * d * moveSpd * leg.Sp * legCadence;
                     leg.Ph -= Math.Floor(leg.Ph);
@@ -4640,6 +5613,11 @@ namespace CaterpillarOverlay
 
         private void StartNap(Monster m)
         {
+            if (TouchesRamp(m))
+            {
+                m.Timer = 40;      // not here; try again further along
+                return;
+            }
             m.State = "sleep";
             m.Mood = "sleep";
             m.LookDown = false;
@@ -4708,7 +5686,7 @@ namespace CaterpillarOverlay
                 }
 
                 double postEdge = m.Dir == -1 ? (m.X - plat.Left - pad) : (plat.Right - m.X - pad);
-                bool hitWall = atScreenEdge && ((m.Dir == -1 && m.X <= 32) || (m.Dir == 1 && m.X >= _screenW - 32));
+                bool hitWall = atScreenEdge && ((m.Dir == -1 && m.X <= ScreenPad) || (m.Dir == 1 && m.X >= _screenW - ScreenPad));
 
                 if (adj != null)
                 {
@@ -4733,7 +5711,7 @@ namespace CaterpillarOverlay
                             m.Dir = -m.Dir;
                             m.Turns++;
                             m.Speed = 0.95 + 1.35 * _rng.NextDouble();
-                            m.X = Clamp(m.X, Math.Max(plat.Left + pad + 1, 33), Math.Min(plat.Right - pad - 1, _screenW - 33));
+                            m.X = Clamp(m.X, Math.Max(plat.Left + pad + 1, ScreenPad + 1), Math.Min(plat.Right - pad - 1, _screenW - ScreenPad - 1));
                         }
                     }
                     else if (canTrip && r < tripChance)
@@ -4796,8 +5774,8 @@ namespace CaterpillarOverlay
                 m.X += m.Dir * moveSpd * d;
                 m.Y = _screenH - 4;
                 m.Timer -= d;
-                if (m.X < 34) { m.X = 34; m.Dir = 1; }
-                if (m.X > _screenW - 34) { m.X = _screenW - 34; m.Dir = -1; }
+                if (m.X < ScreenPad) { m.X = ScreenPad; m.Dir = 1; }
+                if (m.X > _screenW - ScreenPad) { m.X = _screenW - ScreenPad; m.Dir = -1; }
                 if (m.Timer <= 0)
                 {
                     if (m.Has(TraitFlags.Sleepy) && m.SleepCd <= 0 && _rng.NextDouble() < 0.35)
@@ -4936,7 +5914,7 @@ namespace CaterpillarOverlay
 
             List<Platform> nodes = new List<Platform>();
             nodes.Add(target);
-            for (int i = 0; i < _platforms.Count && nodes.Count < 55; i++)
+            for (int i = 0; i < _platforms.Count && nodes.Count < 120; i++)
             {
                 Platform p = _platforms[i];
                 if (!SamePlatform(p, target) && !SamePlatform(p, cur)) nodes.Add(p);
@@ -5041,7 +6019,13 @@ namespace CaterpillarOverlay
                 ay = t.Y;
             }
 
-            ax = Clamp(ax, 36, _screenW - 36);
+            LaunchJump(m, t, ax, ay, m.Has(TraitFlags.Bouncy) && food == null);
+            return true;
+        }
+
+        private void LaunchJump(Monster m, Platform t, double ax, double ay, bool bounce)
+        {
+            ax = Clamp(ax, ScreenPad + 2, _screenW - ScreenPad - 2);
             double dx = ax - m.X;
             double gr = GetJumpGravity(m, false);
             double arcExtra = m.Has(TraitFlags.CloudHopper) ? (70 + 40 * _rng.NextDouble()) : (36 + 36 * _rng.NextDouble());
@@ -5052,7 +6036,7 @@ namespace CaterpillarOverlay
             double totalT = -vy0 / gr + Math.Sqrt(2 * fall / gr);
 
             m.JumpGrav = gr;
-            m.BouncesLeft = (m.Has(TraitFlags.Bouncy) && food == null) ? (1 + _rng.Next(2)) : 0;
+            m.BouncesLeft = bounce ? (1 + _rng.Next(2)) : 0;
             m.FromPlatId = m.Plat != null ? m.Plat.Id : 0;
             m.Target = t.IsFloor ? null : t;
             m.ToFloor = t.IsFloor;
@@ -5071,7 +6055,6 @@ namespace CaterpillarOverlay
             m.LookDown = false;
             m.FetchCd = 22;
             m.RouteHop = null;
-            return true;
         }
 
         private bool TryRandomJump(Monster m, bool preferUp, bool fleeing)
@@ -5192,7 +6175,7 @@ namespace CaterpillarOverlay
             Platform chosen = scored[_rng.Next(topK)].P;
 
             double tx = m.Has(TraitFlags.Social)
-                ? Clamp(chosen.Left + chosen.Width * (0.25 + 0.5 * _rng.NextDouble()), 36, _screenW - 36)
+                ? Clamp(chosen.Left + chosen.Width * (0.25 + 0.5 * _rng.NextDouble()), ScreenPad + 2, _screenW - ScreenPad - 2)
                 : PickDispersedXOnPlatform(chosen, m);
             double ty = chosen.Y;
             double jdx = tx - m.X;
@@ -5266,9 +6249,8 @@ namespace CaterpillarOverlay
             if (m.RecentIds.Count > 5) m.RecentIds.RemoveAt(0);
         }
 
-        private void SpawnCrumbs(double x, double y, int count, bool isSub)
+        private void SpawnCrumbs(double x, double y, int count, Color[] pal)
         {
-            Color[] pal = isSub ? _subCrumbColors : _appleCrumbColors;
             for (int i = 0; i < count; i++)
             {
                 _particles.Add(new Particle
@@ -5336,13 +6318,120 @@ namespace CaterpillarOverlay
                 DrawSub(dc, _subs[i]);
             }
 
+            if (_drink != null && _drink.RampOut) DrawRamp(dc, _drink);
+
             for (int i = 0; i < _monsterList.Count; i++)
             {
                 DrawMonster(dc, _monsterList[i]);
             }
 
+            if (_drink != null) DrawDrink(dc, _drink);     // in front, so the straw reaches the mouth
+
             DrawParticles(dc);
         }
+
+        // Builds a frozen shape. Shapes that never change are kept in static fields and reused every frame.
+        private static StreamGeometry Shape(Action<StreamGeometryContext> draw)
+        {
+            StreamGeometry g = new StreamGeometry();
+            using (StreamGeometryContext ctx = g.Open()) draw(ctx);
+            g.Freeze();
+            return g;
+        }
+
+        private static Transform Place(double x, double y, double sx, double sy)
+        {
+            MatrixTransform t = new MatrixTransform(sx, 0, 0, sy, x, y);
+            t.Freeze();
+            return t;
+        }
+
+        // Frozen brushes by colour, for particles
+        private readonly Dictionary<Color, SolidColorBrush> _brushes = new Dictionary<Color, SolidColorBrush>();
+
+        private SolidColorBrush BrushFor(Color c)
+        {
+            SolidColorBrush b;
+            if (!_brushes.TryGetValue(c, out b))
+            {
+                b = new SolidColorBrush(c);
+                b.Freeze();
+                _brushes[c] = b;
+            }
+            return b;
+        }
+
+        private static readonly StreamGeometry BodyShape = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-32, -40), true, true);
+            ctx.LineTo(new Point(-27, -40), true, false);
+            ctx.BezierTo(new Point(-20, -39), new Point(-16, -26), new Point(-11, -25), true, false);
+            ctx.LineTo(new Point(31, -22), true, false);
+            ctx.QuadraticBezierTo(new Point(36.5, -21), new Point(38, -15.5), true, false);
+            ctx.QuadraticBezierTo(new Point(37.5, -10), new Point(30, -5.5), true, false);
+            ctx.LineTo(new Point(-21, -9), true, false);
+            ctx.BezierTo(new Point(-30, -11), new Point(-36, -18), new Point(-37.5, -25.5), true, false);
+            ctx.BezierTo(new Point(-37.5, -34), new Point(-36, -40), new Point(-32, -40), true, false);
+        });
+
+        private static readonly StreamGeometry HappyMouth = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-34.2, -24.2), false, false);
+            ctx.QuadraticBezierTo(new Point(-28.8, -20.5), new Point(-24, -27.2), true, false);
+        });
+
+        private static readonly StreamGeometry MehMouth = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-33.5, -23.8), false, false);
+            ctx.LineTo(new Point(-31.8, -25.4), true, false);
+            ctx.LineTo(new Point(-30.5, -24.3), true, false);
+            ctx.LineTo(new Point(-28.9, -26.4), true, false);
+            ctx.LineTo(new Point(-27.2, -25.3), true, false);
+            ctx.LineTo(new Point(-25.5, -27.1), true, false);
+            ctx.LineTo(new Point(-23.8, -26.2), true, false);
+            ctx.LineTo(new Point(-21.8, -27.9), true, false);
+        });
+
+        private static readonly StreamGeometry PleasedMouth = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-34, -24.5), true, true);
+            ctx.LineTo(new Point(-24.2, -28.2), true, false);
+            ctx.BezierTo(new Point(-23.8, -20.8), new Point(-31.5, -20), new Point(-34, -24.5), true, false);
+        });
+
+        private static readonly StreamGeometry SadMouth = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-32.8, -21.8), false, false);
+            ctx.BezierTo(new Point(-33, -27.5), new Point(-24.2, -27.5), new Point(-24.2, -21.5), true, false);
+        });
+
+        private static readonly StreamGeometry SipMouth = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-32.4, -21.2), false, false);
+            ctx.BezierTo(new Point(-29.4, -20.6), new Point(-25.2, -21.6), new Point(-24.2, -27), true, false);
+        });
+
+        private static readonly StreamGeometry ClosedEyes = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-35.6, -28.4), false, false);
+            ctx.QuadraticBezierTo(new Point(-33.4, -25.8), new Point(-31.2, -28.2), true, false);
+            ctx.BeginFigure(new Point(-30.1, -32.6), false, false);
+            ctx.QuadraticBezierTo(new Point(-26, -28.6), new Point(-21.9, -32.4), true, false);
+        });
+
+        private static readonly StreamGeometry TearEye1 = MakeArcChord(-33.4, -28.1, 2.35, 2.35, 0.45, 2.7);
+        private static readonly StreamGeometry TearEye2 = MakeArcChord(-26.0, -32.3, 4.45, 4.45, 0.25, 2.9);
+        private static readonly Transform TongueTilt = MakeTongueTilt();
+
+        private static Transform MakeTongueTilt()
+        {
+            RotateTransform t = new RotateTransform(-12.6, -28.8, -23.2);
+            t.Freeze();
+            return t;
+        }
+
+        // Antennae only move while eating and sleeping; the other moods share one shape each
+        private readonly Dictionary<string, StreamGeometry> _antennae = new Dictionary<string, StreamGeometry>();
 
         private void DrawMonster(DrawingContext dc, Monster m)
         {
@@ -5354,25 +6443,18 @@ namespace CaterpillarOverlay
             double sx = m.Dir == -1 ? scale : -scale;
             double sy = scale * m.Sy * (m.Mood == "eat" ? (1 + 0.025 * breath) : (m.Mood == "sleep" ? (1 + 0.035 * breath) : 1.0));
 
-            dc.PushTransform(new TranslateTransform(m.X + shiver, m.Y));
-            dc.PushTransform(new RotateTransform(m.Rot * 180.0 / Math.PI));
-            dc.PushTransform(new ScaleTransform(sx, sy));
+            Matrix place = Matrix.Identity;
+            place.Scale(sx, sy);
+            place.Rotate(m.Rot * 180.0 / Math.PI);
+            place.Translate(m.X + shiver, m.Y);
+            MatrixTransform placeTransform = new MatrixTransform(place);
+            placeTransform.Freeze();
+            dc.PushTransform(placeTransform);
 
-            StreamGeometry body = new StreamGeometry();
-            using (StreamGeometryContext ctx = body.Open())
-            {
-                ctx.BeginFigure(new Point(-32, -40), true, true);
-                ctx.LineTo(new Point(-27, -40), true, false);
-                ctx.BezierTo(new Point(-20, -39), new Point(-16, -26), new Point(-11, -25), true, false);
-                ctx.LineTo(new Point(31, -22), true, false);
-                ctx.QuadraticBezierTo(new Point(36.5, -21), new Point(38, -15.5), true, false);
-                ctx.QuadraticBezierTo(new Point(37.5, -10), new Point(30, -5.5), true, false);
-                ctx.LineTo(new Point(-21, -9), true, false);
-                ctx.BezierTo(new Point(-30, -11), new Point(-36, -18), new Point(-37.5, -25.5), true, false);
-                ctx.BezierTo(new Point(-37.5, -34), new Point(-36, -40), new Point(-32, -40), true, false);
-            }
-            body.Freeze();
-            dc.DrawGeometry(m.BodyBrush, m.BorderPen, body);
+            dc.DrawGeometry(m.BodyBrush, m.BorderPen, BodyShape);
+
+            // when it leans to push, each leg stretches or folds so that its foot stays on the floor
+            double lean = m.FeetOnFloor && m.State == "drink" ? -Math.Tan(m.Rot) * sx / sy : 0;
 
             StreamGeometry legsGeom = new StreamGeometry();
             using (StreamGeometryContext ctx = legsGeom.Open())
@@ -5381,7 +6463,7 @@ namespace CaterpillarOverlay
                 {
                     LegState leg = m.Legs[i];
                     double r = leg.Lx + leg.Dx;
-                    double l = -1.2 - leg.Lift;
+                    double l = -1.2 - leg.Lift + lean * r;
                     ctx.BeginFigure(new Point(leg.Lx, leg.Ty), false, false);
                     ctx.LineTo(new Point(r, l), true, false);
                     ctx.BezierTo(new Point(r - 4.2, l + 0.4), new Point(r - 4.2, l - 3.4), new Point(r - 0.1, l - 2.2), true, false);
@@ -5392,8 +6474,6 @@ namespace CaterpillarOverlay
 
             DrawFace(dc, m, breath);
 
-            dc.Pop();
-            dc.Pop();
             dc.Pop();
         }
 
@@ -5407,7 +6487,7 @@ namespace CaterpillarOverlay
                 ax1 = -34; ay1 = -40; cx1 = -31; cy1 = -46.5; ex1 = -25; ey1 = -42.5;
                 ax2 = -38; ay2 = -35; cx2 = -43; cy2 = -36; ex2 = -45.5; ey2 = -28;
             }
-            else if (m.Mood == "meh")
+            else if (m.Mood == "meh" || m.Mood == "sip")
             {
                 ax1 = -33; ay1 = -40; cx1 = -28; cy1 = -47.5; ex1 = -19.5; ey1 = -40;
                 ax2 = -38; ay2 = -32.5; cx2 = -45; cy2 = -34.5; ex2 = -44; ey2 = -22;
@@ -5431,31 +6511,28 @@ namespace CaterpillarOverlay
             Pen antPen = m.Mood == "eat" ? _eatAntPen : _blackPen19;
             Brush antBrush = m.Mood == "eat" ? _eatAntBrush : Brushes.Black;
 
-            StreamGeometry antGeom = new StreamGeometry();
-            using (StreamGeometryContext ctx = antGeom.Open())
+            bool moving = m.Mood == "eat" || m.Mood == "sleep";
+            StreamGeometry antGeom = null;
+            if (moving || !_antennae.TryGetValue(m.Mood, out antGeom))
             {
-                ctx.BeginFigure(new Point(ax1, ay1), false, false);
-                ctx.QuadraticBezierTo(new Point(cx1, cy1), new Point(ex1, ey1), true, false);
-                ctx.BeginFigure(new Point(ax2, ay2), false, false);
-                ctx.QuadraticBezierTo(new Point(cx2, cy2), new Point(ex2, ey2), true, false);
+                antGeom = new StreamGeometry();
+                using (StreamGeometryContext ctx = antGeom.Open())
+                {
+                    ctx.BeginFigure(new Point(ax1, ay1), false, false);
+                    ctx.QuadraticBezierTo(new Point(cx1, cy1), new Point(ex1, ey1), true, false);
+                    ctx.BeginFigure(new Point(ax2, ay2), false, false);
+                    ctx.QuadraticBezierTo(new Point(cx2, cy2), new Point(ex2, ey2), true, false);
+                }
+                antGeom.Freeze();
+                if (!moving) _antennae[m.Mood] = antGeom;
             }
-            antGeom.Freeze();
             dc.DrawGeometry(null, antPen, antGeom);
             dc.DrawEllipse(antBrush, null, new Point(ex1, ey1), 1.8, 1.8);
             dc.DrawEllipse(antBrush, null, new Point(ex2, ey2), 1.8, 1.8);
 
             if (m.Mood == "sleep")
             {
-                StreamGeometry closedEyes = new StreamGeometry();
-                using (StreamGeometryContext ctx = closedEyes.Open())
-                {
-                    ctx.BeginFigure(new Point(-35.6, -28.4), false, false);
-                    ctx.QuadraticBezierTo(new Point(-33.4, -25.8), new Point(-31.2, -28.2), true, false);
-                    ctx.BeginFigure(new Point(-30.1, -32.6), false, false);
-                    ctx.QuadraticBezierTo(new Point(-26, -28.6), new Point(-21.9, -32.4), true, false);
-                }
-                closedEyes.Freeze();
-                dc.DrawGeometry(null, _blackPen19, closedEyes);
+                dc.DrawGeometry(null, _blackPen19, ClosedEyes);
                 double mr = 1.55 + 0.45 * a;
                 dc.DrawEllipse(_mouthDark, _sleepMouthPen, new Point(-28.4, -24.4), mr, mr);
                 return;
@@ -5466,8 +6543,8 @@ namespace CaterpillarOverlay
 
             if (m.Mood == "sad")
             {
-                dc.DrawGeometry(_tearBrush, null, MakeArcChord(-33.4, -28.1, 2.35, 2.35, 0.45, 2.7));
-                dc.DrawGeometry(_tearBrush, null, MakeArcChord(-26.0, -32.3, 4.45, 4.45, 0.25, 2.9));
+                dc.DrawGeometry(_tearBrush, null, TearEye1);
+                dc.DrawGeometry(_tearBrush, null, TearEye2);
             }
 
             double pyOff = m.Mood == "sad" ? -0.8 : (m.LookDown ? 0.65 : 0);
@@ -5476,50 +6553,27 @@ namespace CaterpillarOverlay
 
             if (m.Mood == "happy")
             {
-                StreamGeometry g = new StreamGeometry();
-                using (StreamGeometryContext ctx = g.Open())
-                {
-                    ctx.BeginFigure(new Point(-34.2, -24.2), false, false);
-                    ctx.QuadraticBezierTo(new Point(-28.8, -20.5), new Point(-24, -27.2), true, false);
-                }
-                g.Freeze();
-                dc.DrawGeometry(null, _blackPen2, g);
+                dc.DrawGeometry(null, _blackPen2, HappyMouth);
             }
             else if (m.Mood == "meh")
             {
-                StreamGeometry g = new StreamGeometry();
-                using (StreamGeometryContext ctx = g.Open())
-                {
-                    ctx.BeginFigure(new Point(-33.5, -23.8), false, false);
-                    ctx.LineTo(new Point(-31.8, -25.4), true, false);
-                    ctx.LineTo(new Point(-30.5, -24.3), true, false);
-                    ctx.LineTo(new Point(-28.9, -26.4), true, false);
-                    ctx.LineTo(new Point(-27.2, -25.3), true, false);
-                    ctx.LineTo(new Point(-25.5, -27.1), true, false);
-                    ctx.LineTo(new Point(-23.8, -26.2), true, false);
-                    ctx.LineTo(new Point(-21.8, -27.9), true, false);
-                }
-                g.Freeze();
-                dc.DrawGeometry(null, _blackPen2, g);
+                dc.DrawGeometry(null, _blackPen2, MehMouth);
+            }
+            else if (m.Mood == "sip")
+            {
+                dc.DrawGeometry(null, _blackPen2, SipMouth);
+                dc.DrawEllipse(_mouthDark, _sleepMouthPen, new Point(-SipMouthX, -SipMouthY), 1.9, 1.9);
             }
             else if (m.Mood == "pleased")
             {
-                StreamGeometry g = new StreamGeometry();
-                using (StreamGeometryContext ctx = g.Open())
-                {
-                    ctx.BeginFigure(new Point(-34, -24.5), true, true);
-                    ctx.LineTo(new Point(-24.2, -28.2), true, false);
-                    ctx.BezierTo(new Point(-23.8, -20.8), new Point(-31.5, -20), new Point(-34, -24.5), true, false);
-                }
-                g.Freeze();
-                dc.DrawGeometry(_mouthDark, null, g);
+                dc.DrawGeometry(_mouthDark, null, PleasedMouth);
 
-                dc.PushTransform(new RotateTransform(-12.6, -28.8, -23.2));
+                dc.PushTransform(TongueTilt);
                 dc.DrawEllipse(_tongueBrush, null, new Point(-28.8, -23.2), 3.4, 1.4);
                 dc.Pop();
 
                 dc.DrawLine(_tongueLinePen, new Point(-29, -24.4), new Point(-28.5, -21.9));
-                dc.DrawGeometry(null, _blackPen2, g);
+                dc.DrawGeometry(null, _blackPen2, PleasedMouth);
             }
             else if (m.Mood == "eat")
             {
@@ -5537,77 +6591,186 @@ namespace CaterpillarOverlay
             }
             else
             {
-                StreamGeometry g = new StreamGeometry();
-                using (StreamGeometryContext ctx = g.Open())
-                {
-                    ctx.BeginFigure(new Point(-32.8, -21.8), false, false);
-                    ctx.BezierTo(new Point(-33, -27.5), new Point(-24.2, -27.5), new Point(-24.2, -21.5), true, false);
-                }
-                g.Freeze();
-                dc.DrawGeometry(null, _blackPen2, g);
+                dc.DrawGeometry(null, _blackPen2, SadMouth);
             }
+        }
+
+        // Apple artwork, built once: whole and bitten
+        private static readonly DrawingGroup[] _appleArt = new DrawingGroup[2];
+
+        private static DrawingGroup GetAppleArt(bool bitten)
+        {
+            int index = bitten ? 1 : 0;
+            if (_appleArt[index] != null) return _appleArt[index];
+
+            DrawingGroup group = new DrawingGroup();
+            using (DrawingContext dc = group.Open())
+            {
+                StreamGeometry stem = new StreamGeometry();
+                using (StreamGeometryContext ctx = stem.Open())
+                {
+                    ctx.BeginFigure(new Point(-0.5, -17.5), false, false);
+                    ctx.QuadraticBezierTo(new Point(-2, -23.5), new Point(-6.8, -24.5), true, false);
+                }
+                stem.Freeze();
+                dc.DrawGeometry(null, MakePen("#a87650", 2.6), stem);
+
+                Brush red = MakeBrush("#ee1f25");
+                Pen rim = MakePen("#df6b84", 2.4);
+
+                if (!bitten)
+                {
+                    StreamGeometry body = new StreamGeometry();
+                    using (StreamGeometryContext ctx = body.Open())
+                    {
+                        ctx.BeginFigure(new Point(0, -17.5), true, true);
+                        ctx.BezierTo(new Point(6.5, -22), new Point(12.5, -18), new Point(12, -10), true, false);
+                        ctx.BezierTo(new Point(11.5, -2.5), new Point(6.5, 0), new Point(0, -0.5), true, false);
+                        ctx.BezierTo(new Point(-6.5, 0), new Point(-11.5, -2.5), new Point(-12, -10), true, false);
+                        ctx.BezierTo(new Point(-12.5, -18), new Point(-6.5, -22), new Point(0, -17.5), true, false);
+                    }
+                    body.Freeze();
+                    dc.DrawGeometry(red, rim, body);
+                }
+                else
+                {
+                    StreamGeometry body = new StreamGeometry();
+                    using (StreamGeometryContext ctx = body.Open())
+                    {
+                        ctx.BeginFigure(new Point(0, -17.5), true, true);
+                        ctx.BezierTo(new Point(4, -20.5), new Point(8.2, -19.5), new Point(9.8, -17.2), true, false);
+                        ctx.QuadraticBezierTo(new Point(2.2, -11), new Point(9.2, -4.2), true, false);
+                        ctx.BezierTo(new Point(7.2, -1.2), new Point(4, 0), new Point(0, -0.5), true, false);
+                        ctx.BezierTo(new Point(-6.5, 0), new Point(-11.8, -2.5), new Point(-12, -10), true, false);
+                        ctx.BezierTo(new Point(-12.2, -17.5), new Point(-7, -21), new Point(-5, -19.8), true, false);
+                        ctx.QuadraticBezierTo(new Point(-2.5, -18.5), new Point(0, -17.5), true, false);
+                    }
+                    body.Freeze();
+                    dc.DrawGeometry(red, rim, body);
+
+                    StreamGeometry flesh = new StreamGeometry();
+                    using (StreamGeometryContext ctx = flesh.Open())
+                    {
+                        ctx.BeginFigure(new Point(9.4, -16.8), true, true);
+                        ctx.QuadraticBezierTo(new Point(2.4, -11), new Point(9, -4.5), true, false);
+                        ctx.QuadraticBezierTo(new Point(6.2, -10.8), new Point(9.4, -16.8), true, false);
+                    }
+                    flesh.Freeze();
+                    dc.DrawGeometry(MakeBrush("#ffef08"), MakePen("#f6e9b2", 2.0), flesh);
+                }
+            }
+            group.Freeze();
+            _appleArt[index] = group;
+            return group;
         }
 
         private void DrawApple(DrawingContext dc, FoodItem f)
         {
             double sc = f.Sc * (f.Bites == 2 ? 0.74 : 0.92);
-            dc.PushTransform(new TranslateTransform(f.X, f.Y));
-            dc.PushTransform(new ScaleTransform(f.Flip * sc, sc));
-
-            StreamGeometry stem = new StreamGeometry();
-            using (StreamGeometryContext ctx = stem.Open())
-            {
-                ctx.BeginFigure(new Point(-0.5, -17.5), false, false);
-                ctx.QuadraticBezierTo(new Point(-2, -23.5), new Point(-6.8, -24.5), true, false);
-            }
-            stem.Freeze();
-            dc.DrawGeometry(null, MakePen("#a87650", 2.6), stem);
-
-            Brush red = MakeBrush("#ee1f25");
-            Pen rim = MakePen("#df6b84", 2.4);
-
-            if (f.Bites == 0)
-            {
-                StreamGeometry body = new StreamGeometry();
-                using (StreamGeometryContext ctx = body.Open())
-                {
-                    ctx.BeginFigure(new Point(0, -17.5), true, true);
-                    ctx.BezierTo(new Point(6.5, -22), new Point(12.5, -18), new Point(12, -10), true, false);
-                    ctx.BezierTo(new Point(11.5, -2.5), new Point(6.5, 0), new Point(0, -0.5), true, false);
-                    ctx.BezierTo(new Point(-6.5, 0), new Point(-11.5, -2.5), new Point(-12, -10), true, false);
-                    ctx.BezierTo(new Point(-12.5, -18), new Point(-6.5, -22), new Point(0, -17.5), true, false);
-                }
-                body.Freeze();
-                dc.DrawGeometry(red, rim, body);
-            }
-            else
-            {
-                StreamGeometry body = new StreamGeometry();
-                using (StreamGeometryContext ctx = body.Open())
-                {
-                    ctx.BeginFigure(new Point(0, -17.5), true, true);
-                    ctx.BezierTo(new Point(4, -20.5), new Point(8.2, -19.5), new Point(9.8, -17.2), true, false);
-                    ctx.QuadraticBezierTo(new Point(2.2, -11), new Point(9.2, -4.2), true, false);
-                    ctx.BezierTo(new Point(7.2, -1.2), new Point(4, 0), new Point(0, -0.5), true, false);
-                    ctx.BezierTo(new Point(-6.5, 0), new Point(-11.8, -2.5), new Point(-12, -10), true, false);
-                    ctx.BezierTo(new Point(-12.2, -17.5), new Point(-7, -21), new Point(-5, -19.8), true, false);
-                    ctx.QuadraticBezierTo(new Point(-2.5, -18.5), new Point(0, -17.5), true, false);
-                }
-                body.Freeze();
-                dc.DrawGeometry(red, rim, body);
-
-                StreamGeometry flesh = new StreamGeometry();
-                using (StreamGeometryContext ctx = flesh.Open())
-                {
-                    ctx.BeginFigure(new Point(9.4, -16.8), true, true);
-                    ctx.QuadraticBezierTo(new Point(2.4, -11), new Point(9, -4.5), true, false);
-                    ctx.QuadraticBezierTo(new Point(6.2, -10.8), new Point(9.4, -16.8), true, false);
-                }
-                flesh.Freeze();
-                dc.DrawGeometry(MakeBrush("#ffef08"), MakePen("#f6e9b2", 2.0), flesh);
-            }
-
+            dc.PushTransform(Place(f.X, f.Y, f.Flip * sc, sc));
+            dc.DrawDrawing(GetAppleArt(f.Bites != 0));
             dc.Pop();
+        }
+
+        // ---------------------------------------------------------------- drink and ramp art
+
+        private const int DrinkLevels = 48;            // liquid heights drawn; the steps are too small to see
+        private static readonly DrawingGroup[] _drinkArt = new DrawingGroup[DrinkLevels + 1];
+        private static readonly Pen RampPen = MakePen("#880015", 2.7);
+        private static readonly SolidColorBrush RampBrush = MakeBrush("#dfbd94");
+        private StreamGeometry _rampShape;
+        private double _rampShapeH;
+
+        private static double GlassHalfWidth(double height) { return 8.2 + 5.0 * (height - 6) / 52.0; }
+
+        // The glass at a given liquid level, straw bending to the right. Each level is built once.
+        private static DrawingGroup GetDrinkArt(int level)
+        {
+            if (_drinkArt[level] != null) return _drinkArt[level];
+
+            Pen glassPen = MakePen("#c3c3c3", 2.7);
+            Pen strawPen = MakePen("#ffcde0", 3.5);
+            Point strawRim = new Point(6.4, -58.3);    // on the straight line from the bottom of the glass to the bend
+            DrawingGroup group = new DrawingGroup();
+            using (DrawingContext dc = group.Open())
+            {
+                dc.DrawEllipse(MakeBrush("#d2e8e7"), glassPen, new Point(0, -2.9), 12.6, 2.6);
+                dc.DrawGeometry(MakeBrush("#dff6f6"), null, Shape(delegate(StreamGeometryContext ctx)
+                {
+                    ctx.BeginFigure(new Point(-GlassHalfWidth(58), -58), true, true);
+                    ctx.LineTo(new Point(GlassHalfWidth(58), -58), true, false);
+                    ctx.LineTo(new Point(GlassHalfWidth(6), -6), true, false);
+                    ctx.LineTo(new Point(-GlassHalfWidth(6), -6), true, false);
+                }));
+                dc.DrawLine(strawPen, strawRim, new Point(-4.8, -9.6));
+
+                if (level > 0)
+                {
+                    double top = 7 + 41 * level / (double)DrinkLevels;
+                    double w = GlassHalfWidth(top);
+                    SolidColorBrush juice = new SolidColorBrush(Color.FromArgb(120, 246, 168, 50));
+                    dc.DrawGeometry(juice, null, Shape(delegate(StreamGeometryContext ctx)
+                    {
+                        ctx.BeginFigure(new Point(-w, -top), true, true);
+                        ctx.QuadraticBezierTo(new Point(-0.5 * w, -top - 2.2), new Point(0, -top), true, false);
+                        ctx.QuadraticBezierTo(new Point(0.5 * w, -top + 2.2), new Point(w, -top), true, false);
+                        ctx.LineTo(new Point(GlassHalfWidth(7), -7), true, false);
+                        ctx.LineTo(new Point(-GlassHalfWidth(7), -7), true, false);
+                    }));
+                    dc.DrawGeometry(null, MakePen("#efba66", 2.0), Shape(delegate(StreamGeometryContext ctx)
+                    {
+                        ctx.BeginFigure(new Point(1 - w, -top), false, false);
+                        ctx.QuadraticBezierTo(new Point(-0.5 * w, -top - 2.2), new Point(0, -top), true, false);
+                        ctx.QuadraticBezierTo(new Point(0.5 * w, -top + 2.2), new Point(w - 1, -top), true, false);
+                    }));
+                }
+
+                for (int side = -1; side <= 1; side += 2)
+                {
+                    dc.DrawLine(glassPen, new Point(side * GlassHalfWidth(58), -58), new Point(side * GlassHalfWidth(6), -6));
+                }
+                dc.DrawEllipse(MakeBrush("#d2e8e7"), glassPen, new Point(0, -58.4), GlassHalfWidth(58), 2.9);
+
+                dc.DrawGeometry(null, strawPen, Shape(delegate(StreamGeometryContext ctx)
+                {
+                    ctx.BeginFigure(strawRim, false, false);
+                    ctx.LineTo(new Point(8.4, -67), true, true);
+                    ctx.LineTo(new Point(StrawTipX, -StrawTipY), true, true);
+                }));
+                dc.DrawEllipse(MakeBrush("#b3909c"), null, new Point(StrawTipX, -StrawTipY), 1.8, 1.8);
+            }
+            group.Freeze();
+            _drinkArt[level] = group;
+            return group;
+        }
+
+        private static void DrawDrink(DrawingContext dc, DrinkScene s)
+        {
+            dc.PushTransform(Place(s.X, s.Y, s.Side * DrinkScale, DrinkScale * s.Sy));
+            dc.DrawDrawing(GetDrinkArt((int)Math.Ceiling(s.Level * DrinkLevels)));
+            dc.Pop();
+        }
+
+        private void DrawRamp(DrawingContext dc, DrinkScene s)
+        {
+            if (_rampShape == null || Math.Abs(_rampShapeH - s.RampH) > 0.05)
+            {
+                double h = s.RampH;
+                _rampShapeH = h;
+                _rampShape = Shape(delegate(StreamGeometryContext ctx)
+                {
+                    ctx.BeginFigure(new Point(1.4, -1.2), true, true);
+                    ctx.LineTo(new Point(2.0, -0.5 * h), true, true);
+                    for (int i = 0; i < RampTopX.Length - 1; i++)
+                        ctx.LineTo(new Point(RampTopX[i], -h * RampTopY[i]), true, true);
+                    ctx.LineTo(new Point(RampLen, -0.4), true, true);
+                    ctx.LineTo(new Point(118, -1.0), true, true);
+                    ctx.LineTo(new Point(62, -0.6), true, true);
+                    ctx.LineTo(new Point(26, -1.6), true, true);
+                });
+            }
+            dc.PushTransform(Place(s.RampX, s.GroundY, s.Side * DrinkScale, DrinkScale));
+            dc.DrawGeometry(RampBrush, RampPen, _rampShape);
             dc.Pop();
         }
 
@@ -5762,15 +6925,13 @@ namespace CaterpillarOverlay
 
         private void DrawSub(DrawingContext dc, FoodItem f)
         {
-            dc.PushTransform(new TranslateTransform(f.X, f.Y));
-            dc.PushTransform(new ScaleTransform(1.12, 1.12 * f.Sy));
+            dc.PushTransform(Place(f.X, f.Y, 1.12, 1.12 * f.Sy));
 
             bool clipped = f.Bites > 0 || f.BitesL > 0;
             if (clipped) dc.PushClip(GetSubClip(f.BitesL, f.Bites));
             dc.DrawDrawing(GetSubArt());
             if (clipped) dc.Pop();
 
-            dc.Pop();
             dc.Pop();
         }
 
@@ -5785,7 +6946,7 @@ namespace CaterpillarOverlay
                 }
                 else if (p.Kind == 1)
                 {
-                    dc.DrawEllipse(new SolidColorBrush(p.Color), null, new Point(p.X, p.Y), 2.2, 2.2);
+                    dc.DrawEllipse(BrushFor(p.Color), null, new Point(p.X, p.Y), 2.2, 2.2);
                 }
                 else if (p.Kind == 2)
                 {
@@ -5825,7 +6986,7 @@ namespace CaterpillarOverlay
                             ctx.LineTo(new Point(-inner, -inner), true, false);
                         }
                         star.Freeze();
-                        dc.DrawGeometry(new SolidColorBrush(p.Color), _sparklePen, star);
+                        dc.DrawGeometry(BrushFor(p.Color), _sparklePen, star);
                     }
                     else
                     {
@@ -5838,7 +6999,7 @@ namespace CaterpillarOverlay
                             ctx.LineTo(new Point(-r * 0.65, 0), true, false);
                         }
                         dia.Freeze();
-                        dc.DrawGeometry(new SolidColorBrush(p.Color), _sparklePen, dia);
+                        dc.DrawGeometry(BrushFor(p.Color), _sparklePen, dia);
                     }
 
                     dc.Pop();
