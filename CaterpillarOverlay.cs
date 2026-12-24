@@ -6318,15 +6318,15 @@ namespace CaterpillarOverlay
                 DrawSub(dc, _subs[i]);
             }
 
-            if (_drink != null && _drink.RampOut) DrawRamp(dc, _drink);
-
-            for (int i = 0; i < _monsterList.Count; i++)
+            if (_drink != null)
             {
-                if (_drink != null && IsBehindGlass(_monsterList[i], _drink)) DrawThroughGlass(dc, _monsterList[i], _drink);
-                else DrawMonster(dc, _monsterList[i]);
+                DrawAroundGlass(dc, _drink);
+                DrawDrink(dc, _drink);                     // in front, so the straw reaches the mouth
             }
-
-            if (_drink != null) DrawDrink(dc, _drink);     // in front, so the straw reaches the mouth
+            else
+            {
+                for (int i = 0; i < _monsterList.Count; i++) DrawMonster(dc, _monsterList[i]);
+            }
 
             DrawParticles(dc);
         }
@@ -6683,6 +6683,8 @@ namespace CaterpillarOverlay
         private double _rampShapeH;
 
         private static double GlassHalfWidth(double height) { return 8.2 + 5.0 * (height - 6) / 52.0; }
+        private static double LiquidTop(int level) { return 7 + 41 * level / (double)DrinkLevels; }
+        private static int LiquidLevel(DrinkScene s) { return (int)Math.Ceiling(s.Level * DrinkLevels); }
 
         // The glass at a given liquid level, straw bending to the right. Each level is built once.
         private static DrawingGroup GetDrinkArt(int level)
@@ -6703,11 +6705,25 @@ namespace CaterpillarOverlay
                     ctx.LineTo(new Point(GlassHalfWidth(6), -6), true, false);
                     ctx.LineTo(new Point(-GlassHalfWidth(6), -6), true, false);
                 }));
-                dc.DrawLine(strawPen, strawRim, new Point(-4.8, -9.6));
+                Point strawFoot = new Point(-4.8, -9.6);
+                double top = LiquidTop(level);
+                if (level == 0 || top < 11)
+                {
+                    dc.DrawLine(strawPen, strawRim, strawFoot);
+                }
+                else
+                {
+                    // Seen through the juice the straw looks wider and further from the middle, so it "breaks" at the surface
+                    dc.PushClip(new RectangleGeometry(new Rect(-20, -64, 40, 64 - top)));
+                    dc.DrawLine(strawPen, strawRim, strawFoot);
+                    dc.Pop();
+                    dc.PushClip(new RectangleGeometry(new Rect(-20, -top, 40, top)));
+                    dc.DrawLine(MakePen("#ffcde0", 3.5 * 1.33), new Point(strawRim.X * 1.33, strawRim.Y), new Point(strawFoot.X * 1.2, strawFoot.Y));
+                    dc.Pop();
+                }
 
                 if (level > 0)
                 {
-                    double top = 7 + 41 * level / (double)DrinkLevels;
                     double w = GlassHalfWidth(top);
                     SolidColorBrush juice = new SolidColorBrush(Color.FromArgb(155, 246, 168, 50));
                     dc.DrawGeometry(juice, null, Shape(delegate(StreamGeometryContext ctx)
@@ -6748,7 +6764,7 @@ namespace CaterpillarOverlay
         private static void DrawDrink(DrawingContext dc, DrinkScene s)
         {
             dc.PushTransform(Place(s.X, s.Y, s.Side * DrinkScale, DrinkScale * s.Sy));
-            dc.DrawDrawing(GetDrinkArt((int)Math.Ceiling(s.Level * DrinkLevels)));
+            dc.DrawDrawing(GetDrinkArt(LiquidLevel(s)));
             dc.Pop();
         }
 
@@ -6758,60 +6774,121 @@ namespace CaterpillarOverlay
             return Math.Abs(m.X - s.X) < reach + 15 && m.Y > s.Y - 64 * DrinkScale - reach && m.Y < s.Y + 2 * reach;
         }
 
-        // Real glass bends what is behind it. The part of a caterpillar behind the glass is drawn in thin upright
-        // slices, each stretched and shifted a little: widest in the middle, and meeting the rest at the sides.
-        private void DrawThroughGlass(DrawingContext dc, Monster m, DrinkScene s)
+        // Draws the ramp and the caterpillars. Whatever is behind the glass is drawn once around it, and again,
+        // bent, inside it.
+        private void DrawAroundGlass(DrawingContext dc, DrinkScene s)
         {
-            DrawingGroup art = new DrawingGroup();
-            using (DrawingContext inner = art.Open()) DrawMonster(inner, m);
-
-            double top = GlassHalfWidth(58) * DrinkScale;
-            double bottom = GlassHalfWidth(6) * DrinkScale;
             double y0 = s.Y - 58 * DrinkScale * s.Sy;
             double y1 = s.Y - 6 * DrinkScale * s.Sy;
-            StreamGeometry glass = Shape(delegate(StreamGeometryContext ctx)
-            {
-                ctx.BeginFigure(new Point(s.X - top, y0), true, true);
-                ctx.LineTo(new Point(s.X + top, y0), true, false);
-                ctx.LineTo(new Point(s.X + bottom, y1), true, false);
-                ctx.LineTo(new Point(s.X - bottom, y1), true, false);
-            });
+            Geometry glass = GlassStrip(s.X, y0, y1, -1, 1, GlassHalfWidth(58) * DrinkScale, GlassHalfWidth(6) * DrinkScale, 0);
             GeometryGroup outside = new GeometryGroup();       // even-odd: everything except the glass
             outside.Children.Add(new RectangleGeometry(new Rect(-500, -500, _screenW + 1000, _screenH + 1000)));
             outside.Children.Add(glass);
             outside.Freeze();
 
-            dc.PushClip(outside);
-            dc.DrawDrawing(art);
-            dc.Pop();
-
-            const int Slices = 14;
-            dc.PushClip(glass);
-            for (int i = 0; i < Slices; i++)
+            DrawingGroup behind = new DrawingGroup();
+            using (DrawingContext seen = behind.Open())
             {
-                double u0 = 2.0 * i / Slices - 1;
-                double u1 = 2.0 * (i + 1) / Slices - 1;
-                double from0 = Bend(u0), from1 = Bend(u1);
-                double x0 = s.X + u0 * top;
-                double x1 = s.X + u1 * top;
-                double stretch = (u1 - u0) / (from1 - from0);
-                double lift0 = 3.0 * Math.Sin(Math.PI * u0), lift1 = 3.0 * Math.Sin(Math.PI * u1);
-                double src = s.X + from0 * top;
-                double slope = (lift1 - lift0) / ((from1 - from0) * top);
+                if (s.RampOut)
+                {
+                    DrawRamp(seen, s);
+                    dc.PushClip(outside);
+                    DrawRamp(dc, s);
+                    dc.Pop();
+                }
+                for (int i = 0; i < _monsterList.Count; i++)
+                {
+                    Monster m = _monsterList[i];
+                    if (!IsBehindGlass(m, s)) { DrawMonster(dc, m); continue; }
 
-                MatrixTransform warp = new MatrixTransform(stretch, slope, 0, 1, x0 - src * stretch, lift0 - src * slope);
+                    DrawingGroup art = new DrawingGroup();
+                    using (DrawingContext inner = art.Open()) DrawMonster(inner, m);
+                    seen.DrawDrawing(art);
+                    dc.PushClip(outside);
+                    dc.DrawDrawing(art);
+                    dc.Pop();
+                }
+            }
+            if (behind.Bounds.IsEmpty || !behind.Bounds.IntersectsWith(glass.Bounds)) return;
+
+            int level = LiquidLevel(s);
+            double surface = level > 0 ? LiquidTop(level) : 6;
+            DrawBent(dc, behind, s, 58, surface, EmptyBend);
+            if (level > 0) DrawBent(dc, behind, s, surface, 6, JuiceBend);
+        }
+
+        private const int BendSlices = 24;
+        private const double BehindDistance = 0.8;             // how far back things are, in glass radiuses
+        private static readonly double[] EmptyBend = MakeBend(false);
+        private static readonly double[] JuiceBend = MakeBend(true);
+
+        // Slice edges across the glass, -1 to 1, closer together at the sides where the bending is strongest
+        private static double SliceEdge(int i) { return Math.Sin(Math.PI * ((double)i / BendSlices - 0.5)); }
+
+        // Follows a ray of light through a round glass (Snell's law) to find which point behind it is seen at each
+        // slice edge. Juice makes the glass a strong lens: everything looks wider and the sides hide. An empty
+        // glass only bends light in its thin wall, so just the sides are squeezed.
+        private static double[] MakeBend(bool juice)
+        {
+            const double Water = 1.33, Wall = 1.5, Inner = 0.93;
+            double[] from = new double[BendSlices + 1];
+            for (int i = 0; i <= BendSlices; i++)
+            {
+                double u = SliceEdge(i) * 0.995;
+                double turn;
+                if (juice)
+                {
+                    turn = 2 * (Math.Asin(u) - Math.Asin(u / Water));
+                }
+                else
+                {
+                    double v = Math.Max(-0.995, Math.Min(0.995, u / Inner));
+                    turn = 2 * (Math.Asin(u) - Math.Asin(u / Wall) + Math.Asin(v / Wall) - Math.Asin(v));
+                }
+                double x = (u - BehindDistance * Math.Sin(turn)) / Math.Cos(turn);
+                from[i] = Math.Max(-2.0, Math.Min(2.0, x));
+            }
+            return from;
+        }
+
+        // Draws what is behind one part of the glass (heights in glass units) in upright slices that lean with its sides
+        private static void DrawBent(DrawingContext dc, DrawingGroup behind, DrinkScene s, double high, double low, double[] from)
+        {
+            double y0 = s.Y - high * DrinkScale * s.Sy;
+            double y1 = s.Y - low * DrinkScale * s.Sy;
+            if (y1 - y0 < 0.5) return;
+            double w0 = GlassHalfWidth(high) * DrinkScale;
+            double w1 = GlassHalfWidth(low) * DrinkScale;
+            double lean = (w1 - w0) / (y1 - y0);
+
+            for (int i = 0; i < BendSlices; i++)
+            {
+                double u0 = SliceEdge(i), u1 = SliceEdge(i + 1);
+                double span = from[i + 1] - from[i];
+                if (Math.Abs(span) < 0.002) span = span < 0 ? -0.002 : 0.002;
+                double stretch = (u1 - u0) / span;
+                double shift = u0 - stretch * from[i];         // seen = stretch * real + shift, in half widths
+                MatrixTransform warp = new MatrixTransform(stretch, 0, shift * lean, 1,
+                    s.X * (1 - stretch) + shift * (w0 - lean * y0), 0);
                 warp.Freeze();
-                dc.PushClip(new RectangleGeometry(new Rect(x0, y0, x1 - x0 + 0.4, y1 - y0)));   // overlap hides the joins
+                dc.PushClip(GlassStrip(s.X, y0, y1, u0, u1, w0, w1, i < BendSlices - 1 ? 0.4 : 0));   // overlap hides the joins
                 dc.PushTransform(warp);
-                dc.DrawDrawing(art);
+                dc.DrawDrawing(behind);
                 dc.Pop();
                 dc.Pop();
             }
-            dc.Pop();
         }
 
-        // Which point behind the glass shows up at u (-1 to 1 across it)
-        private static double Bend(double u) { return u * (0.5 + 0.5 * u * u); }
+        private static StreamGeometry GlassStrip(double x, double y0, double y1, double u0, double u1, double w0, double w1, double extra)
+        {
+            return Shape(delegate(StreamGeometryContext ctx)
+            {
+                ctx.BeginFigure(new Point(x + u0 * w0, y0), true, true);
+                ctx.LineTo(new Point(x + u1 * w0 + extra, y0), true, false);
+                ctx.LineTo(new Point(x + u1 * w1 + extra, y1), true, false);
+                ctx.LineTo(new Point(x + u0 * w1, y1), true, false);
+            });
+        }
 
         private void DrawRamp(DrawingContext dc, DrinkScene s)
         {
