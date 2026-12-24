@@ -6176,7 +6176,7 @@ namespace CaterpillarOverlay
 
         private void WalkNormally(Monster m, Platform plat, double d, double mult, out double moveSpd)
         {
-            if (!m.Has(TraitFlags.CursorBuddy) && !m.Has(TraitFlags.Social))
+            if (!DragsChute(m) && !m.Has(TraitFlags.CursorBuddy) && !m.Has(TraitFlags.Social))
             {
                 for (int i = 0; i < _monsterList.Count; i++)
                 {
