@@ -39,7 +39,7 @@ namespace CaterpillarOverlay
         Bouncy      = 1 << 12,  // Extra little bounces on landing
         Crybaby     = 1 << 13,  // Cries easily & sheds extra tears
         Sparkly     = 1 << 14,  // Shimmers with twinkling star sparkles
-        Glow        = 1 << 15   // Neon colour, with rays of light coming out
+        Glow        = 1 << 15   // Neon colour, with light shining out all around
     }
 
     public class MonsterPreset
@@ -2128,91 +2128,43 @@ namespace CaterpillarOverlay
 
     // ==================== GLOW ====================
 
-    // The light around a glowing caterpillar: a soft halo, two sets of rays turning slowly in opposite
-    // directions, and a bright rim. Drawn behind the body, in the same coordinates as the body shape.
+    // The light around a glowing caterpillar: an even halo that follows the outline of the body and fades
+    // out smoothly. Drawn behind the body, in the same coordinates as the body shape.
     public class GlowArt
     {
         public const double CenterY = -21;
-        public const double Reach = 66;      // how far the light gets from the centre
+        public const double Reach = 68;      // how far the light gets from the centre
+        private const double Spread = 27;    // how far it gets from the edge of the body
+        private const int Layers = 18;
 
-        // Each set is drawn at three widths on top of each other, which gives the rays soft sides
-        private static readonly StreamGeometry[] LongRays = { MakeRays(9, 0.19), MakeRays(9, 0.12), MakeRays(9, 0.05) };
-        private static readonly StreamGeometry[] ShortRays = { MakeRays(11, 0.14), MakeRays(11, 0.09), MakeRays(11, 0.04) };
-
-        private readonly Brush _halo;
-        private readonly Brush _rays;
-        private readonly Pen[] _rim;
+        private readonly Pen[] _layers = new Pen[Layers];   // widest first, each adding a little more light
 
         public GlowArt(Color c)
         {
-            RadialGradientBrush halo = new RadialGradientBrush();
-            halo.GradientStops.Add(new GradientStop(Color.FromArgb(175, c.R, c.G, c.B), 0));
-            halo.GradientStops.Add(new GradientStop(Color.FromArgb(135, c.R, c.G, c.B), 0.45));
-            halo.GradientStops.Add(new GradientStop(Color.FromArgb(45, c.R, c.G, c.B), 0.75));
-            halo.GradientStops.Add(new GradientStop(Color.FromArgb(0, c.R, c.G, c.B), 1));
-            halo.Freeze();
-            _halo = halo;
-
-            RadialGradientBrush rays = new RadialGradientBrush();
-            rays.MappingMode = BrushMappingMode.Absolute;
-            rays.Center = rays.GradientOrigin = new Point(0, 0);
-            rays.RadiusX = rays.RadiusY = Reach;
-            rays.GradientStops.Add(new GradientStop(Color.FromArgb(95, c.R, c.G, c.B), 0));
-            rays.GradientStops.Add(new GradientStop(Color.FromArgb(75, c.R, c.G, c.B), 0.5));
-            rays.GradientStops.Add(new GradientStop(Color.FromArgb(28, c.R, c.G, c.B), 0.8));
-            rays.GradientStops.Add(new GradientStop(Color.FromArgb(0, c.R, c.G, c.B), 1));
-            rays.Freeze();
-            _rays = rays;
-
-            _rim = new Pen[] { MakeRim(c, 60, 13), MakeRim(c, 110, 7.5) };
-        }
-
-        private static Pen MakeRim(Color c, byte alpha, double width)
-        {
-            Pen p = new Pen(new SolidColorBrush(Color.FromArgb(alpha, c.R, c.G, c.B)), width);
-            p.LineJoin = PenLineJoin.Round;
-            p.Freeze();
-            return p;
-        }
-
-        private static StreamGeometry MakeRays(int count, double halfWidth)
-        {
-            StreamGeometry g = new StreamGeometry();
-            g.FillRule = FillRule.Nonzero;
-            using (StreamGeometryContext ctx = g.Open())
+            double before = 0;
+            for (int i = 0; i < Layers; i++)
             {
-                for (int i = 0; i < count; i++)
-                {
-                    double a = 2 * Math.PI * i / count;
-                    ctx.BeginFigure(new Point(0, 0), true, true);
-                    ctx.LineTo(new Point(Reach * Math.Cos(a - halfWidth), Reach * Math.Sin(a - halfWidth)), true, false);
-                    ctx.LineTo(new Point(Reach * Math.Cos(a + halfWidth), Reach * Math.Sin(a + halfWidth)), true, false);
-                }
+                double near = (i + 1.0) / Layers;            // 0 at the outer edge of the light, 1 at the body
+                double strength = 0.75 * near * near;
+                double add = 1 - (1 - strength) / (1 - before);
+                before = strength;
+
+                Color light = Color.FromArgb((byte)Math.Max(1, Math.Round(255 * add)), c.R, c.G, c.B);
+                Pen p = new Pen(new SolidColorBrush(light), 2 * Spread * (Layers - i) / Layers);
+                p.LineJoin = PenLineJoin.Round;
+                p.Freeze();
+                _layers[i] = p;
             }
-            g.Freeze();
-            return g;
         }
 
         // time is in 60ths of a second
         public void Draw(DrawingContext dc, double time, Geometry body)
         {
-            double pulse = Math.Sin(0.045 * time);
-            dc.DrawEllipse(_halo, null, new Point(0, CenterY), 62 + 3 * pulse, 45 + 3 * pulse);
-            DrawRays(dc, LongRays, 0.25 * time, 0.95 + 0.05 * pulse);
-            DrawRays(dc, ShortRays, 14 - 0.17 * time, 0.80 - 0.05 * pulse);
-            for (int i = 0; i < _rim.Length; i++) dc.DrawGeometry(null, _rim[i], body);
-        }
-
-        private void DrawRays(DrawingContext dc, Geometry[] rays, double degrees, double size)
-        {
-            Matrix m = Matrix.Identity;
-            m.Rotate(degrees % 360.0);
-            m.Scale(size, size);
-            m.Translate(0, CenterY);
-            MatrixTransform t = new MatrixTransform(m);
+            double pulse = 1 + 0.02 * Math.Sin(0.045 * time);
+            MatrixTransform t = new MatrixTransform(pulse, 0, 0, pulse, 0, CenterY * (1 - pulse));
             t.Freeze();
             dc.PushTransform(t);
-            for (int i = 0; i < rays.Length; i++) dc.DrawGeometry(_rays, null, rays[i]);
+            for (int i = 0; i < Layers; i++) dc.DrawGeometry(null, _layers[i], body);
             dc.Pop();
         }
 
@@ -2404,7 +2356,7 @@ namespace CaterpillarOverlay
             new TraitOption(TraitFlags.Bouncy,      "Bouncy",       "Does extra little hops when landing"),
             new TraitOption(TraitFlags.Crybaby,     "Dramatic",     "Cries easily from small drops with extra tears"),
             new TraitOption(TraitFlags.Sparkly,     "Sparkly",      "Shimmers with glowing star sparkles"),
-            new TraitOption(TraitFlags.Glow,        "Glow",         "Turns its colour neon and shines rays of light")
+            new TraitOption(TraitFlags.Glow,        "Glow",         "Turns its colour neon and shines light all around")
         };
 
         public CustomCaterpillarDialog(int customNumber)
