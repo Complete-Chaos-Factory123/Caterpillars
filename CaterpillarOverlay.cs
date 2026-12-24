@@ -127,7 +127,8 @@ namespace CaterpillarOverlay
         Climb,      // it walks up the ramp
         Sip,        // it drinks through the straw
         Hop,        // it hops over the glass to the other side
-        PushOut     // it pushes the empty glass (and the ramp) off the screen
+        PushRampAway, // it pushes the ramp back off the screen
+        PushOut     // it comes back and pushes the empty glass off too
     }
 
     // One "embeverage" drink, from the glass falling to it being pushed off the screen
@@ -199,6 +200,7 @@ namespace CaterpillarOverlay
         public double JumpGrav = 0.42;
         public int BouncesLeft;
         public double SparkleCd;
+        public bool FeetOnFloor;    // leaning, but every foot still reaches the floor (pushing the ramp)
 
         public bool Has(TraitFlags f) { return (Traits & f) != 0; }
         public double SizeScale { get { return Has(TraitFlags.Child) ? 0.72 : 1.0; } }
@@ -2542,7 +2544,7 @@ namespace CaterpillarOverlay
             _hudPanel.BorderBrush = MakeBrush("#ddb4dc");
             _hudPanel.BorderThickness = new Thickness(2);
             _hudPanel.Padding = new Thickness(10, 8, 10, 8);
-            _hudPanel.Width = 264;
+            _hudPanel.Width = 332;
             _hudPanel.Visibility = Visibility.Collapsed;
 
             StackPanel outer = new StackPanel();
@@ -2585,6 +2587,16 @@ namespace CaterpillarOverlay
                 if (_enabled) SpawnSub(null);
             };
             topRow.Children.Add(feedBtn);
+
+            Button drinkBtn = MakePillButton("embeverage", "#ffe3b8", "#eeb765", "#5a3a10");
+            drinkBtn.Height = 28;
+            drinkBtn.Margin = new Thickness(0, 0, 5, 0);
+            drinkBtn.ToolTip = "Drop a drink (extra clicks line up more drinks)";
+            drinkBtn.Click += delegate(object s, RoutedEventArgs e)
+            {
+                OrderDrink();
+            };
+            topRow.Children.Add(drinkBtn);
 
             // Crisp, centered vector minimize icon button
             Border minBar = new Border();
@@ -2630,17 +2642,6 @@ namespace CaterpillarOverlay
             _hudExtras = new StackPanel();
             _hudExtras.Orientation = Orientation.Vertical;
             _hudExtras.Margin = new Thickness(0, 7, 0, 0);
-
-            Button drinkBtn = MakePillButton("embeverage", "#ffe3b8", "#eeb765", "#5a3a10");
-            drinkBtn.Height = 28;
-            drinkBtn.Margin = new Thickness(0, 0, 0, 7);
-            drinkBtn.HorizontalAlignment = HorizontalAlignment.Center;
-            drinkBtn.ToolTip = "Drop a drink (extra clicks line up more drinks)";
-            drinkBtn.Click += delegate(object s, RoutedEventArgs e)
-            {
-                OrderDrink();
-            };
-            _hudExtras.Children.Add(drinkBtn);
 
             StackPanel swatchRow = new StackPanel();
             swatchRow.Orientation = Orientation.Horizontal;
@@ -3882,7 +3883,10 @@ namespace CaterpillarOverlay
         private const double DrinkScale = 1.08;
         private const double StrawTipX = 18, StrawTipY = 50;
         private const double RampGap = 19;             // glass centre to the upright face of the ramp
-        private const double RampFlat = 74, RampLen = 146;
+        private const double RampLen = 146;
+        // Hand-drawn outline of the ramp top: distance from the upright face, and height as a share of RampH
+        private static readonly double[] RampTopX = { 0, 16, 36, 52, 73, 96, 112, 128, 143, RampLen };
+        private static readonly double[] RampTopY = { 0.98, 1.0, 0.975, 0.995, 1.01, 0.77, 0.60, 0.37, 0.07, 0 };
         private const double SipMouthX = 32.8, SipMouthY = 22;   // mouth position on a sipping caterpillar
         private const int MaxDrinksWaiting = 5;
 
@@ -3945,7 +3949,10 @@ namespace CaterpillarOverlay
         {
             double q = (x - s.RampX) * s.Side / DrinkScale;
             if (q < 0 || q >= RampLen) return 0;
-            return q <= RampFlat ? s.RampH : s.RampH * (RampLen - q) / (RampLen - RampFlat);
+            int i = 1;
+            while (q > RampTopX[i]) i++;
+            double f = (q - RampTopX[i - 1]) / (RampTopX[i] - RampTopX[i - 1]);
+            return s.RampH * (RampTopY[i - 1] + (RampTopY[i] - RampTopY[i - 1]) * f);
         }
 
         private void UpdateDrink(double d)
@@ -4024,11 +4031,12 @@ namespace CaterpillarOverlay
             double edge = side > 0 ? _screenW : 0;
             double pace = Math.Max(0.75, GetWalkMultiplier(m, true));
             double pushSpd = 1.35 * pace;
-            double behindRamp = side * (RampLen * DrinkScale + 16 * ms);   // from the ramp face to a caterpillar pushing it
+            double behindRamp = side * (RampLen * DrinkScale + 20 * ms);   // from the ramp face to a caterpillar pushing it
             double tilt = 0;
             bool onRamp = false;
 
             m.Mood = "pleased";
+            m.FeetOnFloor = false;
 
             switch (s.Phase)
             {
@@ -4053,6 +4061,7 @@ namespace CaterpillarOverlay
                     m.X = s.RampX + behindRamp;
                     m.Dir = -side;
                     tilt = -side * 0.13;                       // head down, shoving
+                    m.FeetOnFloor = true;
                     if (left <= pushSpd * d)
                     {
                         s.Sy = 0.95;
@@ -4092,7 +4101,7 @@ namespace CaterpillarOverlay
                     break;
 
                 case DrinkPhase.Hop:
-                    if (!s.Engaged) { SetDrinkPhase(s, DrinkPhase.PushOut, false); break; }
+                    if (!s.Engaged) { SetDrinkPhase(s, DrinkPhase.PushRampAway, false); break; }
                     s.T += d / 48.0;
                     double t = Math.Min(1.0, s.T);
                     double fromX = side * (StrawTipX * DrinkScale + SipMouthX * ms);
@@ -4102,9 +4111,29 @@ namespace CaterpillarOverlay
                     if (t >= 1.0)
                     {
                         m.Sy = 0.78;
-                        SetDrinkPhase(s, DrinkPhase.PushOut, false);
+                        SetDrinkPhase(s, DrinkPhase.PushRampAway, false);
                     }
                     return;
+
+                case DrinkPhase.PushRampAway:
+                    double faceX = -side * 36.5 * ms;          // head against the upright face
+                    if (!s.Engaged)
+                    {
+                        s.Engaged = WalkDrinker(s, m, s.RampX + faceX, pace, d);
+                        break;
+                    }
+                    s.MoveSpd = pushSpd;
+                    s.RampX += side * pushSpd * d;
+                    m.X = s.RampX + faceX;
+                    m.Dir = side;
+                    tilt = side * 0.08;
+                    m.FeetOnFloor = true;
+                    if ((s.RampX - edge) * side > 4)
+                    {
+                        s.RampOut = false;
+                        SetDrinkPhase(s, DrinkPhase.PushOut, false);
+                    }
+                    break;
 
                 case DrinkPhase.PushOut:
                     double pushX = -side * (12 * DrinkScale + 36.5 * ms);
@@ -4115,7 +4144,6 @@ namespace CaterpillarOverlay
                     }
                     s.MoveSpd = pushSpd;
                     s.X += side * pushSpd * d;
-                    s.RampX = s.X + side * RampGap * DrinkScale;
                     m.X = s.X + pushX;
                     m.Dir = side;
                     if ((s.X - edge) * side > 24 * DrinkScale)
@@ -5799,8 +5827,8 @@ namespace CaterpillarOverlay
 
         private static readonly StreamGeometry SipMouth = Shape(delegate(StreamGeometryContext ctx)
         {
-            ctx.BeginFigure(new Point(-31.6, -21.6), false, false);
-            ctx.QuadraticBezierTo(new Point(-28.2, -23.4), new Point(-28.8, -28), true, false);
+            ctx.BeginFigure(new Point(-32.4, -21.2), false, false);
+            ctx.BezierTo(new Point(-28.6, -20.6), new Point(-23.2, -23), new Point(-20.8, -30), true, false);
         });
 
         private static readonly StreamGeometry ClosedEyes = Shape(delegate(StreamGeometryContext ctx)
@@ -5845,6 +5873,9 @@ namespace CaterpillarOverlay
 
             dc.DrawGeometry(m.BodyBrush, m.BorderPen, BodyShape);
 
+            // when it leans to push, each leg stretches or folds so that its foot stays on the floor
+            double lean = m.FeetOnFloor && m.State == "drink" ? -Math.Tan(m.Rot) * sx / sy : 0;
+
             StreamGeometry legsGeom = new StreamGeometry();
             using (StreamGeometryContext ctx = legsGeom.Open())
             {
@@ -5852,7 +5883,7 @@ namespace CaterpillarOverlay
                 {
                     LegState leg = m.Legs[i];
                     double r = leg.Lx + leg.Dx;
-                    double l = -1.2 - leg.Lift;
+                    double l = -1.2 - leg.Lift + lean * r;
                     ctx.BeginFigure(new Point(leg.Lx, leg.Ty), false, false);
                     ctx.LineTo(new Point(r, l), true, false);
                     ctx.BezierTo(new Point(r - 4.2, l + 0.4), new Point(r - 4.2, l - 3.4), new Point(r - 0.1, l - 2.2), true, false);
@@ -6065,9 +6096,12 @@ namespace CaterpillarOverlay
 
         private const int DrinkLevels = 48;            // liquid heights drawn; the steps are too small to see
         private static readonly DrawingGroup[] _drinkArt = new DrawingGroup[DrinkLevels + 1];
-        private static readonly Pen RampPen = MakePen("#880015", 2.6);
+        private static readonly Pen RampPen = MakePen("#880015", 2.7);
+        private static readonly SolidColorBrush RampBrush = MakeBrush("#dfbd94");
         private StreamGeometry _rampShape;
         private double _rampShapeH;
+
+        private static double GlassHalfWidth(double height) { return 8.2 + 5.0 * (height - 6) / 52.0; }
 
         // The glass at a given liquid level, straw bending to the right. Each level is built once.
         private static DrawingGroup GetDrinkArt(int level)
@@ -6076,61 +6110,51 @@ namespace CaterpillarOverlay
 
             Pen glassPen = MakePen("#c3c3c3", 2.7);
             Pen strawPen = MakePen("#ffcde0", 3.5);
+            Point strawRim = new Point(6.4, -58.3);    // on the straight line from the bottom of the glass to the bend
             DrawingGroup group = new DrawingGroup();
             using (DrawingContext dc = group.Open())
             {
-                dc.DrawEllipse(MakeBrush("#d2e8e7"), glassPen, new Point(0.6, -2.9), 12.6, 2.6);
+                dc.DrawEllipse(MakeBrush("#d2e8e7"), glassPen, new Point(0, -2.9), 12.6, 2.6);
                 dc.DrawGeometry(MakeBrush("#dff6f6"), null, Shape(delegate(StreamGeometryContext ctx)
                 {
-                    ctx.BeginFigure(new Point(-14.4, -58), true, true);
-                    ctx.LineTo(new Point(11.4, -58), true, false);
-                    ctx.LineTo(new Point(9.6, -22), true, false);
-                    ctx.LineTo(new Point(8.4, -6.4), true, false);
-                    ctx.LineTo(new Point(-8, -6.4), true, false);
-                    ctx.LineTo(new Point(-12, -22), true, false);
+                    ctx.BeginFigure(new Point(-GlassHalfWidth(58), -58), true, true);
+                    ctx.LineTo(new Point(GlassHalfWidth(58), -58), true, false);
+                    ctx.LineTo(new Point(GlassHalfWidth(6), -6), true, false);
+                    ctx.LineTo(new Point(-GlassHalfWidth(6), -6), true, false);
                 }));
-                dc.DrawLine(strawPen, new Point(2.2, -53), new Point(-4.6, -9.6));
+                dc.DrawLine(strawPen, strawRim, new Point(-4.8, -9.6));
 
                 if (level > 0)
                 {
-                    double full = level / (double)DrinkLevels;
-                    double top = -7 - 41 * full;
-                    double wl = -8.4 - 5.2 * full;
-                    double wr = 8.2 + 2.2 * full;
-                    double mid = 0.5 * (wl + wr);
+                    double top = 7 + 41 * level / (double)DrinkLevels;
+                    double w = GlassHalfWidth(top);
                     SolidColorBrush juice = new SolidColorBrush(Color.FromArgb(120, 246, 168, 50));
                     dc.DrawGeometry(juice, null, Shape(delegate(StreamGeometryContext ctx)
                     {
-                        ctx.BeginFigure(new Point(wl, top), true, true);
-                        ctx.QuadraticBezierTo(new Point(0.5 * (wl + mid), top - 2.4), new Point(mid, top), true, false);
-                        ctx.QuadraticBezierTo(new Point(0.5 * (mid + wr), top + 2.0), new Point(wr, top), true, false);
-                        ctx.LineTo(new Point(8.2, -7), true, false);
-                        ctx.LineTo(new Point(-8, -7), true, false);
+                        ctx.BeginFigure(new Point(-w, -top), true, true);
+                        ctx.QuadraticBezierTo(new Point(-0.5 * w, -top - 2.2), new Point(0, -top), true, false);
+                        ctx.QuadraticBezierTo(new Point(0.5 * w, -top + 2.2), new Point(w, -top), true, false);
+                        ctx.LineTo(new Point(GlassHalfWidth(7), -7), true, false);
+                        ctx.LineTo(new Point(-GlassHalfWidth(7), -7), true, false);
                     }));
                     dc.DrawGeometry(null, MakePen("#efba66", 2.0), Shape(delegate(StreamGeometryContext ctx)
                     {
-                        ctx.BeginFigure(new Point(wl + 1, top), false, false);
-                        ctx.QuadraticBezierTo(new Point(0.5 * (wl + mid), top - 2.4), new Point(mid, top), true, false);
-                        ctx.QuadraticBezierTo(new Point(0.5 * (mid + wr), top + 2.0), new Point(wr - 1, top), true, false);
+                        ctx.BeginFigure(new Point(1 - w, -top), false, false);
+                        ctx.QuadraticBezierTo(new Point(-0.5 * w, -top - 2.2), new Point(0, -top), true, false);
+                        ctx.QuadraticBezierTo(new Point(0.5 * w, -top + 2.2), new Point(w - 1, -top), true, false);
                     }));
                 }
 
-                dc.DrawGeometry(null, glassPen, Shape(delegate(StreamGeometryContext ctx)
+                for (int side = -1; side <= 1; side += 2)
                 {
-                    ctx.BeginFigure(new Point(-14.6, -58), false, false);
-                    ctx.LineTo(new Point(-13.6, -36), true, false);
-                    ctx.LineTo(new Point(-12, -22), true, false);
-                    ctx.LineTo(new Point(-8.4, -6), true, false);
-                    ctx.BeginFigure(new Point(11.6, -58), false, false);
-                    ctx.LineTo(new Point(10.4, -34), true, false);
-                    ctx.LineTo(new Point(8.6, -6), true, false);
-                }));
-                dc.DrawEllipse(MakeBrush("#d2e8e7"), glassPen, new Point(-1.5, -58.4), 13.1, 2.9);
+                    dc.DrawLine(glassPen, new Point(side * GlassHalfWidth(58), -58), new Point(side * GlassHalfWidth(6), -6));
+                }
+                dc.DrawEllipse(MakeBrush("#d2e8e7"), glassPen, new Point(0, -58.4), GlassHalfWidth(58), 2.9);
 
                 dc.DrawGeometry(null, strawPen, Shape(delegate(StreamGeometryContext ctx)
                 {
-                    ctx.BeginFigure(new Point(2.8, -56.6), false, false);
-                    ctx.LineTo(new Point(9.2, -66.6), true, true);
+                    ctx.BeginFigure(strawRim, false, false);
+                    ctx.LineTo(new Point(8.4, -67), true, true);
                     ctx.LineTo(new Point(StrawTipX, -StrawTipY), true, true);
                 }));
                 dc.DrawEllipse(MakeBrush("#b3909c"), null, new Point(StrawTipX, -StrawTipY), 1.8, 1.8);
@@ -6155,14 +6179,18 @@ namespace CaterpillarOverlay
                 _rampShapeH = h;
                 _rampShape = Shape(delegate(StreamGeometryContext ctx)
                 {
-                    ctx.BeginFigure(new Point(0, -1), true, true);
-                    ctx.LineTo(new Point(0, -h), true, true);
-                    ctx.LineTo(new Point(RampFlat, -h), true, true);
-                    ctx.LineTo(new Point(RampLen, -1), true, true);
+                    ctx.BeginFigure(new Point(1.4, -1.2), true, true);
+                    ctx.LineTo(new Point(2.0, -0.5 * h), true, true);
+                    for (int i = 0; i < RampTopX.Length - 1; i++)
+                        ctx.LineTo(new Point(RampTopX[i], -h * RampTopY[i]), true, true);
+                    ctx.LineTo(new Point(RampLen, -0.4), true, true);
+                    ctx.LineTo(new Point(118, -1.0), true, true);
+                    ctx.LineTo(new Point(62, -0.6), true, true);
+                    ctx.LineTo(new Point(26, -1.6), true, true);
                 });
             }
             dc.PushTransform(Place(s.RampX, s.GroundY, s.Side * DrinkScale, DrinkScale));
-            dc.DrawGeometry(Brushes.White, RampPen, _rampShape);
+            dc.DrawGeometry(RampBrush, RampPen, _rampShape);
             dc.Pop();
         }
 
