@@ -6708,7 +6708,7 @@ namespace CaterpillarOverlay
                 {
                     double top = 7 + 41 * level / (double)DrinkLevels;
                     double w = GlassHalfWidth(top);
-                    SolidColorBrush juice = new SolidColorBrush(Color.FromArgb(120, 246, 168, 50));
+                    SolidColorBrush juice = new SolidColorBrush(Color.FromArgb(155, 246, 168, 50));
                     dc.DrawGeometry(juice, null, Shape(delegate(StreamGeometryContext ctx)
                     {
                         ctx.BeginFigure(new Point(-w, -top), true, true);
