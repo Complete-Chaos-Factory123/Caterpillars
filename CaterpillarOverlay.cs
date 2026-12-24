@@ -209,6 +209,16 @@ namespace CaterpillarOverlay
         public double Chute;        // parachute: 0 none, up to ChuteOut it streams out, up to 1 it fills with air
         public double ChuteT;       // time spent under the filled canopy
         public double ChuteRot;     // lean of the canopy, which trails behind the caterpillar
+        public double ChuteDown;    // time since touchdown, 0 while still in the air
+        public double ChuteX, ChuteY;       // middle of the canopy's hem, once down
+        public double ChuteEndX, ChuteEndY; // where the cords meet, once down
+        public double ChuteGround;
+        public double ChuteTip;     // 0 upright to 1 lying on its side
+        public double ChuteWide;
+        public double ChuteFlip;    // 1 to -1 when it is pulled back over itself
+        public double ChuteSink;
+        public int ChuteSide;       // which side it fell to
+        public double ChuteLoose;   // 1 while tied on, then folds shut to 0
         public bool Dropped;        // let go by the mouse
         public bool FeetOnFloor;    // leaning, but every foot still reaches the floor (pushing the ramp)
 
@@ -4203,7 +4213,12 @@ namespace CaterpillarOverlay
                 Monster m = _monsterList[i];
                 double reach = 64 * m.SizeScale + 2 * Math.Max(Math.Abs(m.Vx), Math.Abs(m.Vy));
                 _ownArt.Add(new Rect(m.X - reach, m.Y - reach - 6, 2 * reach, reach + 6 + (m.State == "jump" || m.State == "drag" || m.State == "float" ? reach : 10)));
-                if (m.Chute > 0)
+                if (m.Chute > 0 && m.ChuteDown > 0)
+                {
+                    double around = 85 * m.SizeScale;
+                    _ownArt.Add(new Rect(m.ChuteX - around, m.ChuteY - around, 2 * around, 2 * around));
+                }
+                else if (m.Chute > 0)
                 {
                     double half = 125 * m.SizeScale + 2 * Math.Abs(m.Vx);
                     double top = 112 * m.SizeScale + 2 * Math.Abs(m.Vy);
@@ -4270,6 +4285,7 @@ namespace CaterpillarOverlay
 
         private FoodItem GetActiveFood(Monster m)
         {
+            if (DragsChute(m)) return null;
             for (int i = 0; i < _subs.Count; i++)
             {
                 if (!_subs[i].Falling && _subs[i].Eaters.Contains(m)) return _subs[i];
@@ -5071,9 +5087,7 @@ namespace CaterpillarOverlay
 
             if (m.State != "float" && m.Chute > 0)
             {
-                // The empty canopy tips over behind it and folds away
-                m.Chute = Math.Max(0, m.Chute - 0.05 * d);
-                m.ChuteRot = Clamp(m.ChuteRot - 0.08 * m.Dir * d, -1.4, 1.4);
+                UpdateLandedChute(m, d);
             }
 
             FoodItem food = GetActiveFood(m);
@@ -5658,6 +5672,7 @@ namespace CaterpillarOverlay
                     m.BouncesLeft = 0;
                     m.Chute = 0;
                     m.ChuteT = 0;
+                    m.ChuteDown = 0;
                     m.ChuteRot = Math.Atan2(-m.Vx, m.Vy);
                     m.Rot = Math.IEEERemainder(m.Rot, 2 * Math.PI);
                     UpdateFloating(m, d, food);
@@ -5798,6 +5813,7 @@ namespace CaterpillarOverlay
         private const double ChuteOut = 0.4;          // Chute value at which the canopy is out and starts to fill
         private const double ChuteFallLeft = 130;     // a parachute needs about this much height to be any use
 
+        private const double ChuteStay = 200;         // how long it is dragged along, about 3 seconds
         private const double SlipChance = 0.3;        // how often a short fall goes through the edge it lands on
 
         // True once it is dropping fast, not on its way to somewhere it aimed for, with a long way still to go
@@ -5826,6 +5842,92 @@ namespace CaterpillarOverlay
         {
             double t = Clamp((m.Chute - ChuteOut) / (1 - ChuteOut), 0, 1);
             return t * t * (3 - 2 * t);
+        }
+
+        // While it drags a parachute it does not hop about, trip off edges or go after food
+        private static bool DragsChute(Monster m) { return m.ChuteDown > 0 && m.ChuteLoose >= 1 && m.State == "walk"; }
+
+        // After touchdown the canopy loses its air, sinks and tips over behind the caterpillar, which drags it along
+        // the ground until the cords come loose and it folds shut. If the caterpillar jumps, eats or is picked up, they
+        // come loose at once. Whatever the caterpillar does, the parachute is gone within ChuteStay + 60 of touchdown.
+        private void UpdateLandedChute(Monster m, double d)
+        {
+            double size = 1.08 * m.SizeScale;
+            bool tied = m.State == "walk" || m.State == "idle";
+            if (m.ChuteDown <= 0)
+            {
+                double wide, tall;
+                ChuteShape(m, out wide, out tall);
+                double cords = (ChuteTie.Y - ChuteHemY) * size * tall;
+                m.ChuteEndX = m.X;
+                m.ChuteEndY = m.Y + ChuteTie.Y * size * m.Sy;
+                m.ChuteX = m.ChuteEndX + cords * Math.Sin(m.ChuteRot);
+                m.ChuteY = m.ChuteEndY - cords * Math.Cos(m.ChuteRot);
+                m.ChuteWide = wide;
+                m.ChuteGround = tied ? m.Y : _screenH - 4;
+                m.ChuteTip = 0;
+                m.ChuteFlip = 1;
+                m.ChuteSink = Math.Max(0, m.Vy);
+                m.ChuteSide = -m.Dir;
+                m.ChuteLoose = 1;
+            }
+            m.ChuteDown += d;
+            if (!tied || m.ChuteDown > ChuteStay) m.ChuteLoose = Math.Min(m.ChuteLoose, 0.999);
+            if (m.ChuteLoose < 1)
+            {
+                m.ChuteLoose -= 0.018 * d;
+                if (m.ChuteLoose <= 0) { m.Chute = 0; m.ChuteDown = 0; return; }
+                m.ChuteEndY = Math.Min(m.ChuteGround - 1, m.ChuteEndY + 2.5 * d);
+            }
+            else
+            {
+                m.ChuteEndX = m.X;
+                m.ChuteEndY = m.Y + ChuteTie.Y * size * m.Sy;
+                m.ChuteY += m.Y - m.ChuteGround;        // the window under it moved
+                m.ChuteGround = m.Y;
+            }
+
+            // Sink and tip over, drifting to its side, while the air goes out
+            double lean = m.ChuteTip * m.ChuteTip * (3 - 2 * m.ChuteTip);
+            double lying = m.ChuteGround - 36 * size * m.ChuteWide * lean;
+            if (m.ChuteTip < 1)
+            {
+                m.ChuteSink += (1.9 - m.ChuteSink) * Math.Min(1.0, 0.08 * d);
+                m.ChuteY += m.ChuteSink * d;
+                m.ChuteX += m.ChuteSide * 1.3 * lean * d;
+                m.ChuteTip = Math.Min(1, m.ChuteTip + 0.026 * d);
+                m.ChuteRot += (m.ChuteSide * 0.5 * Math.PI * lean - m.ChuteRot) * Math.Min(1.0, 0.3 * d);
+            }
+            else
+            {
+                m.ChuteRot = m.ChuteSide * 0.5 * Math.PI;
+                m.ChuteY += (lying - m.ChuteY) * Math.Min(1.0, 0.3 * d);
+            }
+            m.ChuteY = Math.Min(m.ChuteY, lying);
+
+            // Tight cords pull it along; it flutters as it slides
+            double slide = 0;
+            double reach = 60 * size;
+            double away = m.ChuteX - m.ChuteEndX;
+            if (m.ChuteLoose >= 1 && Math.Abs(away) > reach)
+            {
+                double x = m.ChuteEndX + Math.Sign(away) * reach;
+                slide = Math.Abs(x - m.ChuteX);
+                m.ChuteX += (x - m.ChuteX) * Math.Min(1.0, 0.5 * d);
+                double flip = Math.Sign(away) == m.ChuteSide ? 1 : -1;
+                m.ChuteFlip += (flip - m.ChuteFlip) * Math.Min(1.0, 0.1 * d);
+            }
+            double flutter = Math.Min(1, slide) * 0.07 * Math.Sin(0.4 * _tickCount);
+            double open = 1 - 0.68 * lean + flutter;
+            m.ChuteWide += (Math.Min(open, m.ChuteTip < 1 ? m.ChuteWide + 0.02 : open) - m.ChuteWide) * Math.Min(1.0, 0.2 * d);
+        }
+
+        // Width and length of the canopy in the air, where 1 is fully open
+        private static void ChuteShape(Monster m, out double wide, out double tall)
+        {
+            double wobble = 0.16 * Math.Exp(-m.ChuteT / 14) * Math.Sin(0.3 * m.ChuteT);    // it overfills, then settles
+            wide = (0.1 + 0.9 * ChuteFill(m)) * (1 + wobble);
+            tall = (0.15 + 0.85 * Math.Min(1, m.Chute / ChuteOut)) * (1 - 0.6 * wobble);
         }
 
         // Under a parachute: the canopy streams out, fills and brakes the fall with a tug, then the caterpillar
@@ -5872,6 +5974,8 @@ namespace CaterpillarOverlay
                 if (hit != null)
                 {
                     LandOnPlatform(m, hit, false, food);
+                    if (m.State == "idle") m.State = "walk";
+                    if (m.State == "walk") m.Timer = 150;      // time to drag the canopy along
                     return;
                 }
             }
@@ -5885,7 +5989,7 @@ namespace CaterpillarOverlay
                 m.Sy = 0.86;
                 m.State = "walk";
                 m.Mood = "pleased";
-                m.Timer = 40;
+                m.Timer = 150;
             }
         }
 
@@ -6009,7 +6113,7 @@ namespace CaterpillarOverlay
                 double distFromBack = m.Dir == -1 ? (plat.Right - m.X - pad) : (m.X - plat.Left - pad);
                 double warnZone = Math.Min(44, Math.Max(16, 0.35 * (plat.Width - 2 * pad)));
                 Platform adj = distToEdge < warnZone ? FindAdjacentPlatform(plat, m.Dir) : null;
-                bool highEnoughToTrip = m.Y < 0.76 * _screenH && !atScreenEdge;
+                bool highEnoughToTrip = m.Y < 0.76 * _screenH && !atScreenEdge && !DragsChute(m);
                 bool fearless = m.Has(TraitFlags.Fearless) || m.Has(TraitFlags.CloudHopper);
 
                 if (!fearless && distToEdge < warnZone && adj == null && !atScreenEdge)
@@ -6412,6 +6516,7 @@ namespace CaterpillarOverlay
 
         private bool TryRandomJump(Monster m, bool preferUp, bool fleeing)
         {
+            if (!fleeing && DragsChute(m)) return false;
             FoodItem food = GetActiveFood(m);
             if (!fleeing && food != null && m.FetchCd <= 0)
             {
@@ -6789,81 +6894,93 @@ namespace CaterpillarOverlay
 
         // ---------------------------------------------------------------- parachute, tied on at the middle of the back
 
-        private static readonly Point ChuteTie = new Point(-0.6, -24.3);
+        private static readonly Point ChuteTie = new Point(0, -24.3);
+        private const double ChuteHemY = -57;
         private static readonly SolidColorBrush ChuteBrush = MakeBrush("#d0eef4");
         private static readonly Pen ChuteRimPen = MakePen("#c3c3c3", 2);
         private static readonly Pen ChuteRibPen = MakePen("#c3c3c3", 1.2);
-        private static readonly Pen ChuteCordPen = MakePen("#bdb985", 1.2);
+        private static readonly Pen ChuteCordPen = MakePen("#bdb985", 1.3);
+
+        // The corners of the hem, where the cords are tied
+        private static readonly Point[] ChuteHem = new Point[]
+        {
+            new Point(-34, -57), new Point(-24, -60.5), new Point(-12.5, -63.5), new Point(0, -64.5),
+            new Point(12.5, -63.5), new Point(24, -60.5), new Point(34, -57)
+        };
 
         private static readonly StreamGeometry ChuteCanopy = Shape(delegate(StreamGeometryContext ctx)
         {
-            ctx.BeginFigure(new Point(-35.8, -56.6), true, true);
-            ctx.BezierTo(new Point(-42.1, -64), new Point(-41.1, -69.8), new Point(-35.8, -75.1), true, false);
-            ctx.BezierTo(new Point(-29.5, -83.8), new Point(-20.8, -85.7), new Point(-12.2, -88.1), true, false);
-            ctx.BezierTo(new Point(0.4, -91), new Point(12.9, -87.2), new Point(19.6, -82.8), true, false);
-            ctx.BezierTo(new Point(27.4, -75.6), new Point(26.6, -68.8), new Point(25.6, -56.6), true, false);
-            ctx.QuadraticBezierTo(new Point(22.5, -60.2), new Point(19.5, -57.5), true, false);
-            ctx.QuadraticBezierTo(new Point(17.7, -63.1), new Point(8.7, -61.3), true, false);
-            ctx.QuadraticBezierTo(new Point(7.6, -69.8), new Point(-1.5, -64), true, false);
-            ctx.QuadraticBezierTo(new Point(-4.9, -72.2), new Point(-13.3, -64.8), true, false);
-            ctx.QuadraticBezierTo(new Point(-22.3, -68.8), new Point(-25.2, -60.2), true, false);
-            ctx.QuadraticBezierTo(new Point(-34.3, -63.1), new Point(-35.8, -56.6), true, false);
+            ctx.BeginFigure(ChuteHem[0], true, true);
+            ctx.BezierTo(new Point(-39, -76), new Point(-22, -89.5), new Point(0, -89.5), true, false);
+            ctx.BezierTo(new Point(22, -89.5), new Point(39, -76), ChuteHem[6], true, false);
+            for (int i = 5; i >= 0; i--)
+            {
+                Point a = ChuteHem[i + 1], b = ChuteHem[i];
+                ctx.QuadraticBezierTo(new Point(0.5 * (a.X + b.X), Math.Min(a.Y, b.Y) - 5), b, true, false);
+            }
         });
 
         private static readonly StreamGeometry ChuteRibs = Shape(delegate(StreamGeometryContext ctx)
         {
-            ctx.BeginFigure(new Point(-12.2, -87.6), false, false);
-            ctx.QuadraticBezierTo(new Point(-34.3, -70.3), new Point(-35.8, -56.6), true, false);
-            ctx.BeginFigure(new Point(-12.2, -87.6), false, false);
-            ctx.QuadraticBezierTo(new Point(-23.3, -71.7), new Point(-25.2, -60.2), true, false);
-            ctx.BeginFigure(new Point(-12.2, -87.6), false, false);
-            ctx.QuadraticBezierTo(new Point(-15.8, -76.1), new Point(-13.3, -64.8), true, false);
-            ctx.BeginFigure(new Point(-12.2, -87.6), false, false);
-            ctx.QuadraticBezierTo(new Point(-1.6, -76.1), new Point(-1.5, -64), true, false);
-            ctx.BeginFigure(new Point(-12.2, -87.6), false, false);
-            ctx.QuadraticBezierTo(new Point(9, -74.6), new Point(8.7, -61.3), true, false);
-            ctx.BeginFigure(new Point(-12.2, -87.6), false, false);
-            ctx.QuadraticBezierTo(new Point(20.6, -79.4), new Point(19.5, -57.5), true, false);
+            for (int i = 1; i <= 5; i++)
+            {
+                Point p = ChuteHem[i];
+                ctx.BeginFigure(new Point(0, -89.5), false, false);
+                ctx.QuadraticBezierTo(new Point(1.12 * p.X, -82), p, true, false);
+            }
         });
 
-        private static readonly StreamGeometry ChuteCords = Shape(delegate(StreamGeometryContext ctx)
+        private static void DrawChute(DrawingContext dc, Monster m, Point tie, double size)
         {
-            ctx.BeginFigure(new Point(-35.8, -56.6), false, false);
-            ctx.LineTo(new Point(-0.6, -24.3), true, false);
-            ctx.BeginFigure(new Point(-25.2, -60.2), false, false);
-            ctx.LineTo(new Point(-0.6, -24.3), true, false);
-            ctx.BeginFigure(new Point(-13.3, -64.8), false, false);
-            ctx.LineTo(new Point(-0.6, -24.3), true, false);
-            ctx.BeginFigure(new Point(-1.5, -64), false, false);
-            ctx.LineTo(new Point(-0.6, -24.3), true, false);
-            ctx.BeginFigure(new Point(8.7, -61.3), false, false);
-            ctx.LineTo(new Point(-0.6, -24.3), true, false);
-            ctx.BeginFigure(new Point(19.5, -57.5), false, false);
-            ctx.LineTo(new Point(-0.6, -24.3), true, false);
-            ctx.BeginFigure(new Point(25.6, -56.6), false, false);
-            ctx.LineTo(new Point(-0.6, -24.3), true, false);
-        });
-
-        private static void DrawChute(DrawingContext dc, Monster m, Point tie, double sx, double sy)
-        {
-            double fill = ChuteFill(m);
-            double wobble = 0.16 * Math.Exp(-m.ChuteT / 14) * Math.Sin(0.3 * m.ChuteT);    // it overfills, then settles
-            double wide = (0.1 + 0.9 * fill) * (1 + wobble);
-            double tall = (0.15 + 0.85 * Math.Min(1, m.Chute / ChuteOut)) * (1 - 0.6 * wobble);
+            bool down = m.ChuteDown > 0;
+            double wide, tall;
+            ChuteShape(m, out wide, out tall);
+            Point hem;
+            if (down)
+            {
+                double fold = m.ChuteLoose * (2 - m.ChuteLoose);      // closes up once it is loose
+                wide = m.ChuteWide * fold;
+                tall *= (1 - 0.12 * m.ChuteTip) * m.ChuteFlip * fold;
+                tie = new Point(m.ChuteEndX, m.ChuteEndY);
+                hem = new Point(m.ChuteX, m.ChuteY);
+            }
+            else
+            {
+                double cords = (ChuteTie.Y - ChuteHemY) * size * tall;
+                hem = new Point(tie.X + cords * Math.Sin(m.ChuteRot), tie.Y - cords * Math.Cos(m.ChuteRot));
+            }
 
             Matrix unfold = Matrix.Identity;
-            unfold.Translate(-ChuteTie.X, -ChuteTie.Y);
-            unfold.Scale(sx * wide, sy * tall);
+            unfold.Translate(0, -ChuteHemY);
+            unfold.Scale(size * wide, size * tall);
             unfold.Rotate(m.ChuteRot * 180.0 / Math.PI);
-            unfold.Translate(tie.X, tie.Y);
+            unfold.Translate(hem.X, hem.Y);
             MatrixTransform t = new MatrixTransform(unfold);
             t.Freeze();
+
+            StreamGeometry lines = new StreamGeometry();
+            using (StreamGeometryContext ctx = lines.Open())
+            {
+                for (int i = 0; i < ChuteHem.Length; i++)
+                {
+                    Point p = unfold.Transform(ChuteHem[i]);
+                    ctx.BeginFigure(tie, false, false);
+                    double sag = down ? m.ChuteTip * Math.Max(0, 60 * size - Hypot(p.X - tie.X, p.Y - tie.Y)) : 0;
+                    double midY = 0.5 * (p.Y + tie.Y) + sag;
+                    if (down) midY = Math.Min(midY, m.ChuteGround);
+                    ctx.QuadraticBezierTo(new Point(0.5 * (p.X + tie.X), midY), p, true, false);
+                }
+            }
+            lines.Freeze();
+
+            if (down) dc.PushOpacity(Clamp(3 * m.ChuteLoose, 0, 1));
+            dc.DrawGeometry(null, ChuteCordPen, lines);
             dc.PushTransform(t);
-            dc.DrawGeometry(null, ChuteCordPen, ChuteCords);
             dc.DrawGeometry(ChuteBrush, null, ChuteCanopy);
             dc.DrawGeometry(null, ChuteRibPen, ChuteRibs);
             dc.DrawGeometry(null, ChuteRimPen, ChuteCanopy);
             dc.Pop();
+            if (down) dc.Pop();
         }
 
         private void DrawMonster(DrawingContext dc, Monster m)
@@ -6889,7 +7006,7 @@ namespace CaterpillarOverlay
             {
                 // behind the body, but upright whichever way the body is turned
                 dc.Pop();
-                DrawChute(dc, m, place.Transform(ChuteTie), sx, scale);
+                DrawChute(dc, m, place.Transform(ChuteTie), scale);
                 dc.PushTransform(placeTransform);
             }
             dc.DrawGeometry(m.BodyBrush, m.BorderPen, BodyShape);
