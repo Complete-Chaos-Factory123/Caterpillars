@@ -313,6 +313,9 @@ namespace CaterpillarOverlay
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool SetProp(IntPtr hWnd, string lpString, IntPtr hData);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
@@ -339,6 +342,14 @@ namespace CaterpillarOverlay
 
         [DllImport("dwmapi.dll")]
         public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        // Windows assumes that any window covering a whole monitor is a full-screen app and drops the
+        // taskbar behind it. This documented property says the window is not one. The shell reads it
+        // when the window is shown, so call this after the handle exists but before the first show.
+        public static void KeepTaskbarVisible(IntPtr hWnd)
+        {
+            SetProp(hWnd, "NonRudeHWND", new IntPtr(1));
+        }
 
         public static void EnableDpiAwareness()
         {
@@ -1996,6 +2007,12 @@ namespace CaterpillarOverlay
             _timer.Tick += OnTick;
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            NativeMethods.KeepTaskbarVisible(Handle);
+            base.OnHandleCreated(e);
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
@@ -3298,6 +3315,7 @@ namespace CaterpillarOverlay
         private void OnSourceInitialized(object sender, EventArgs e)
         {
             _overlayHwnd = new WindowInteropHelper(this).Handle;
+            NativeMethods.KeepTaskbarVisible(_overlayHwnd);
             int ex = NativeMethods.GetWindowLong(_overlayHwnd, NativeMethods.GWL_EXSTYLE);
             NativeMethods.SetWindowLong(_overlayHwnd, NativeMethods.GWL_EXSTYLE,
                 ex | NativeMethods.WS_EX_TOPMOST | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE);
