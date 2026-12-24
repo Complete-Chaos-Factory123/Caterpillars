@@ -5828,7 +5828,7 @@ namespace CaterpillarOverlay
         private static readonly StreamGeometry SipMouth = Shape(delegate(StreamGeometryContext ctx)
         {
             ctx.BeginFigure(new Point(-32.4, -21.2), false, false);
-            ctx.BezierTo(new Point(-28.6, -20.6), new Point(-23.2, -23), new Point(-20.8, -30), true, false);
+            ctx.BezierTo(new Point(-29.4, -20.6), new Point(-25.2, -21.6), new Point(-24.2, -27), true, false);
         });
 
         private static readonly StreamGeometry ClosedEyes = Shape(delegate(StreamGeometryContext ctx)
