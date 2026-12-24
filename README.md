@@ -80,7 +80,7 @@ In the designer you can set a name, choose a colour, and combine any of the char
 | Bouncy | Does extra little hops when landing |
 | Dramatic | Cries easily from small drops, with extra tears |
 | Sparkly | Shimmers with star sparkles |
-| Glow | Turns its colour neon and shines light all around |
+| Glow | Shines light all around. Strong colours turn neon, light ones stay light |
 
 Each custom caterpillar gets a button in the menu. Click the button to remove it. Custom caterpillars and other settings are not saved, so they are gone when you exit.
 
