@@ -7629,10 +7629,6 @@ namespace CaterpillarOverlay
             double y0 = s.Y - 58 * DrinkScale * s.Sy;
             double y1 = s.Y - 6 * DrinkScale * s.Sy;
             Geometry glass = GlassStrip(s.X, y0, y1, -1, 1, GlassHalfWidth(58) * DrinkScale, GlassHalfWidth(6) * DrinkScale, 0);
-            GeometryGroup outside = new GeometryGroup();       // even-odd: everything except the glass
-            outside.Children.Add(new RectangleGeometry(new Rect(-500, -500, _screenW + 1000, _screenH + 1000)));
-            outside.Children.Add(glass);
-            outside.Freeze();
 
             DrawingGroup behind = new DrawingGroup();
             using (DrawingContext seen = behind.Open())
@@ -7640,14 +7636,9 @@ namespace CaterpillarOverlay
                 if (s.RampOut)
                 {
                     DrawRamp(seen, s);
-                    using (DrawingContext dc = _canvas.NextLayer(RampBrush, s.RampX, s.GroundY, s.RampH, s.Side, s.X, s.Y, s.Sy))
+                    using (DrawingContext dc = _canvas.NextLayer(RampBrush, s.RampX, s.GroundY, s.RampH, s.Side))
                     {
-                        if (dc != null)
-                        {
-                            dc.PushClip(outside);
-                            DrawRamp(dc, s);
-                            dc.Pop();
-                        }
+                        if (dc != null) DrawRamp(dc, s);       // never touches the glass
                     }
                 }
                 for (int i = 0; i < _monsterList.Count; i++)
@@ -7661,9 +7652,11 @@ namespace CaterpillarOverlay
                         using (DrawingContext inner = art.Open()) DrawMonster(inner, m);
                         art.Freeze();
                         seen.DrawDrawing(art);
-                        dc.PushClip(outside);
+                        Rect box = art.Bounds;
+                        bool cut = box.IntersectsWith(glass.Bounds);
+                        if (cut) dc.PushClip(AllBut(glass, box));
                         dc.DrawDrawing(art);
-                        dc.Pop();
+                        if (cut) dc.Pop();
                     }
                 }
             }
@@ -7687,6 +7680,18 @@ namespace CaterpillarOverlay
                 if (level > 0) DrawBent(dc, behind, inView, s, surface, 6, JuiceBend);
                 DrawDrink(dc, s);                          // in front, so the straw reaches the mouth
             }
+        }
+
+        // The area to draw something with these bounds in, leaving out the glass
+        private static Geometry AllBut(Geometry glass, Rect bounds)
+        {
+            bounds.Union(glass.Bounds);
+            bounds.Inflate(4, 4);
+            GeometryGroup g = new GeometryGroup();       // even-odd: overlapping parts cancel out
+            g.Children.Add(new RectangleGeometry(bounds));
+            g.Children.Add(glass);
+            g.Freeze();
+            return g;
         }
 
         private const int BendSlices = 24;
