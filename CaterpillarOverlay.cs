@@ -213,12 +213,14 @@ namespace CaterpillarOverlay
         public double ChuteX, ChuteY;       // middle of the canopy's hem, once down
         public double ChuteEndX, ChuteEndY; // where the cords meet, once down
         public double ChuteGround;
-        public double ChuteTip;     // 0 upright to 1 lying on its side
+        public double ChuteTip;     // 0 still a canopy, 1 a heap of cloth on the ground
         public double ChuteWide;
-        public double ChuteFlip;    // 1 to -1 when it is pulled back over itself
         public double ChuteSink;
         public int ChuteSide;       // which side it fell to
-        public double ChuteLoose;   // 1 while tied on, then folds shut to 0
+        public double ChuteHeadX, ChuteTailX;   // ends of the cloth: the head is where the cords pull
+        public double ChuteRipple;  // moves the folds along as the cloth slides
+        public double ChutePack;    // 0 to 1 while it is pulled in and put away
+        public double ChuteLoose;   // 1 while tied on, then fades to 0
         public bool Dropped;        // let go by the mouse
         public bool FeetOnFloor;    // leaning, but every foot still reaches the floor (pushing the ramp)
 
@@ -5813,7 +5815,8 @@ namespace CaterpillarOverlay
         private const double ChuteOut = 0.4;          // Chute value at which the canopy is out and starts to fill
         private const double ChuteFallLeft = 130;     // a parachute needs about this much height to be any use
 
-        private const double ChuteStay = 200;         // how long it is dragged along, about 3 seconds
+        private const double ChuteStay = 200;         // when it starts to pack the parachute away, about 3 seconds
+        private const double ClothLength = 62;
         private const double SlipChance = 0.3;        // how often a short fall goes through the edge it lands on
 
         // True once it is dropping fast, not on its way to somewhere it aimed for, with a long way still to go
@@ -5844,12 +5847,21 @@ namespace CaterpillarOverlay
             return t * t * (3 - 2 * t);
         }
 
-        // While it drags a parachute it does not hop about, trip off edges or go after food
-        private static bool DragsChute(Monster m) { return m.ChuteDown > 0 && m.ChuteLoose >= 1 && m.State == "walk"; }
+        // While it still has a parachute to drag or pack it does not hop about, trip off edges or go after food
+        private static bool DragsChute(Monster m)
+        {
+            return m.ChuteDown > 0 && m.ChuteLoose >= 1 && (m.State == "walk" || m.State == "idle");
+        }
 
-        // After touchdown the canopy loses its air, sinks and tips over behind the caterpillar, which drags it along
-        // the ground until the cords come loose and it folds shut. If the caterpillar jumps, eats or is picked up, they
-        // come loose at once. Whatever the caterpillar does, the parachute is gone within ChuteStay + 60 of touchdown.
+        private static double Ease(double t)
+        {
+            t = Clamp(t, 0, 1);
+            return t * t * (3 - 2 * t);
+        }
+
+        // After touchdown the canopy loses its air and drops behind the caterpillar as a heap of cloth. The caterpillar
+        // drags it along, then stops, pulls it in and hops the bundle onto its back, where it is packed away. If it jumps, eats or is picked up
+        // first, the cords come loose and the cloth fades. Either way it is gone within ChuteStay + 140 of touchdown.
         private void UpdateLandedChute(Monster m, double d)
         {
             double size = 1.08 * m.SizeScale;
@@ -5866,13 +5878,14 @@ namespace CaterpillarOverlay
                 m.ChuteWide = wide;
                 m.ChuteGround = tied ? m.Y : _screenH - 4;
                 m.ChuteTip = 0;
-                m.ChuteFlip = 1;
-                m.ChuteSink = Math.Max(0, m.Vy);
+                m.ChutePack = 0;
+                m.ChuteRipple = 0;
+                m.ChuteSink = Clamp(m.Vy, 0, 3);
                 m.ChuteSide = -m.Dir;
                 m.ChuteLoose = 1;
             }
             m.ChuteDown += d;
-            if (!tied || m.ChuteDown > ChuteStay) m.ChuteLoose = Math.Min(m.ChuteLoose, 0.999);
+            if (!tied) m.ChuteLoose = Math.Min(m.ChuteLoose, 0.999);
             if (m.ChuteLoose < 1)
             {
                 m.ChuteLoose -= 0.018 * d;
@@ -5885,41 +5898,45 @@ namespace CaterpillarOverlay
                 m.ChuteEndY = m.Y + ChuteTie.Y * size * m.Sy;
                 m.ChuteY += m.Y - m.ChuteGround;        // the window under it moved
                 m.ChuteGround = m.Y;
+
+                if (m.ChuteDown > ChuteStay)
+                {
+                    if (m.ChutePack <= 0)
+                    {
+                        m.State = "idle";               // it stops to pack
+                        m.Mood = "pleased";
+                        m.LookDown = false;
+                        m.Timer = 95;
+                    }
+                    m.ChutePack += 0.013 * d;
+                    if (m.ChutePack >= 1) { m.Chute = 0; m.ChuteDown = 0; m.Sy = 1.1; return; }
+                }
             }
 
-            // Sink and tip over, drifting to its side, while the air goes out
-            double lean = m.ChuteTip * m.ChuteTip * (3 - 2 * m.ChuteTip);
-            double lying = m.ChuteGround - 36 * size * m.ChuteWide * lean;
+            double length = ClothLength * size * (1 - 0.7 * Ease(m.ChutePack / 0.45));
+            m.ChuteSink += (2.4 - m.ChuteSink) * Math.Min(1.0, 0.07 * d);
+            m.ChuteY = Math.Min(m.ChuteGround, m.ChuteY + m.ChuteSink * d);
             if (m.ChuteTip < 1)
             {
-                m.ChuteSink += (1.9 - m.ChuteSink) * Math.Min(1.0, 0.08 * d);
-                m.ChuteY += m.ChuteSink * d;
-                m.ChuteX += m.ChuteSide * 1.3 * lean * d;
-                m.ChuteTip = Math.Min(1, m.ChuteTip + 0.026 * d);
-                m.ChuteRot += (m.ChuteSide * 0.5 * Math.PI * lean - m.ChuteRot) * Math.Min(1.0, 0.3 * d);
+                // Lose air: drift back, lean and crumple on the way down
+                m.ChuteTip = Math.Min(1, m.ChuteTip + 0.024 * d);
+                m.ChuteX += m.ChuteSide * 2.2 * Math.Sin(Math.PI * m.ChuteTip) * d;
+                m.ChuteRot += (m.ChuteSide * 0.5 * Ease(2 * m.ChuteTip) - m.ChuteRot) * Math.Min(1.0, 0.15 * d);
+                m.ChuteHeadX = m.ChuteX - 0.45 * m.ChuteSide * length;
+                m.ChuteTailX = m.ChuteX + 0.45 * m.ChuteSide * length;
             }
-            else
-            {
-                m.ChuteRot = m.ChuteSide * 0.5 * Math.PI;
-                m.ChuteY += (lying - m.ChuteY) * Math.Min(1.0, 0.3 * d);
-            }
-            m.ChuteY = Math.Min(m.ChuteY, lying);
 
-            // Tight cords pull it along; it flutters as it slides
-            double slide = 0;
-            double reach = 60 * size;
-            double away = m.ChuteX - m.ChuteEndX;
-            if (m.ChuteLoose >= 1 && Math.Abs(away) > reach)
+            // The cords pull the head along, and the head pulls the tail. Turning back just rumples the cloth.
+            if (m.ChuteLoose >= 1)
             {
-                double x = m.ChuteEndX + Math.Sign(away) * reach;
-                slide = Math.Abs(x - m.ChuteX);
-                m.ChuteX += (x - m.ChuteX) * Math.Min(1.0, 0.5 * d);
-                double flip = Math.Sign(away) == m.ChuteSide ? 1 : -1;
-                m.ChuteFlip += (flip - m.ChuteFlip) * Math.Min(1.0, 0.1 * d);
+                double reach = (64 - 18 * Ease(m.ChutePack / 0.45)) * size;
+                double head = m.ChuteEndX + Clamp(m.ChuteHeadX - m.ChuteEndX, -reach, reach);
+                double slide = (head - m.ChuteHeadX) * Math.Min(1.0, 0.35 * d);
+                m.ChuteHeadX += slide;
+                m.ChuteTailX = m.ChuteHeadX + Clamp(m.ChuteTailX - m.ChuteHeadX, -length, length);
+                m.ChuteRipple += 0.09 * slide;
+                if (m.ChuteTip >= 1) m.ChuteX = 0.5 * (m.ChuteHeadX + m.ChuteTailX);
             }
-            double flutter = Math.Min(1, slide) * 0.07 * Math.Sin(0.4 * _tickCount);
-            double open = 1 - 0.68 * lean + flutter;
-            m.ChuteWide += (Math.Min(open, m.ChuteTip < 1 ? m.ChuteWide + 0.02 : open) - m.ChuteWide) * Math.Min(1.0, 0.2 * d);
         }
 
         // Width and length of the canopy in the air, where 1 is fully open
@@ -6898,6 +6915,7 @@ namespace CaterpillarOverlay
         private const double ChuteHemY = -57;
         private static readonly SolidColorBrush ChuteBrush = MakeBrush("#d0eef4");
         private static readonly Pen ChuteRimPen = MakePen("#c3c3c3", 2);
+        private static readonly Pen ChuteClothPen = MakePen("#c3c3c3", 1.8);
         private static readonly Pen ChuteRibPen = MakePen("#c3c3c3", 1.2);
         private static readonly Pen ChuteCordPen = MakePen("#bdb985", 1.3);
 
@@ -6930,57 +6948,187 @@ namespace CaterpillarOverlay
             }
         });
 
+        // The canopy's outline as points, so that it can crumple: over the top from left to right, then back
+        // along the hem
+        private const int ChuteTopPoints = 28;
+        private const int ChuteHemPoints = 24;
+        private static readonly Point[] ChuteOutline = MakeChuteOutline();
+
+        private static Point[] MakeChuteOutline()
+        {
+            Point[] pts = new Point[ChuteTopPoints + 1 + ChuteHemPoints];
+            for (int i = 0; i <= ChuteTopPoints; i++)
+            {
+                double t = 2.0 * i / ChuteTopPoints;
+                double side = t <= 1 ? -1 : 1;
+                if (t > 1) t = 2 - t;
+                double q = 1 - t;
+                double b0 = q * q * q, b1 = 3 * q * q * t, b2 = 3 * q * t * t, b3 = t * t * t;
+                pts[i] = new Point(side * (34 * b0 + 39 * b1 + 22 * b2), -57 * b0 - 76 * b1 - 89.5 * b2 - 89.5 * b3);
+            }
+            int per = ChuteHemPoints / 6;
+            for (int i = 1; i <= ChuteHemPoints; i++)
+            {
+                int k = 6 - (i - 1) / per;
+                double t = (double)((i - 1) % per + 1) / per;
+                Point a = ChuteHem[k], b = ChuteHem[k - 1];
+                double y = Math.Min(a.Y, b.Y) - 5;
+                pts[ChuteTopPoints + i] = new Point(a.X + (b.X - a.X) * t,
+                    (1 - t) * (1 - t) * a.Y + 2 * t * (1 - t) * y + t * t * b.Y);
+            }
+            return pts;
+        }
+
+        // Height of the heap of cloth, u from 0 at its left end to 1 at its right end. "pull" runs from -1 to 1: which
+        // way it is stretched, with the head at the left when positive.
+        private static double ClothTop(double u, double pull, double ripple)
+        {
+            double ends = Math.Pow(Math.Max(0, Math.Sin(Math.PI * u)), 0.55);
+            // round billows with creases between them
+            double folds = 4.2 + 5.0 * Math.Abs(Math.Sin(7.5 * u + 0.5 * ripple)) + 2.6 * Math.Abs(Math.Sin(12.5 * u - 0.8 * ripple + 1));
+            return ends * folds * (1.45 - 0.45 * Math.Abs(pull)) * (1 - 0.35 * pull * (2 * u - 1));
+        }
+
+        private static Point Blend(Point a, Point b, double t) { return new Point(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t); }
+
         private static void DrawChute(DrawingContext dc, Monster m, Point tie, double size)
         {
-            bool down = m.ChuteDown > 0;
+            if (m.ChuteDown > 0) { DrawLandedChute(dc, m, size); return; }
+
             double wide, tall;
             ChuteShape(m, out wide, out tall);
-            Point hem;
-            if (down)
-            {
-                double fold = m.ChuteLoose * (2 - m.ChuteLoose);      // closes up once it is loose
-                wide = m.ChuteWide * fold;
-                tall *= (1 - 0.12 * m.ChuteTip) * m.ChuteFlip * fold;
-                tie = new Point(m.ChuteEndX, m.ChuteEndY);
-                hem = new Point(m.ChuteX, m.ChuteY);
-            }
-            else
-            {
-                double cords = (ChuteTie.Y - ChuteHemY) * size * tall;
-                hem = new Point(tie.X + cords * Math.Sin(m.ChuteRot), tie.Y - cords * Math.Cos(m.ChuteRot));
-            }
-
-            Matrix unfold = Matrix.Identity;
-            unfold.Translate(0, -ChuteHemY);
-            unfold.Scale(size * wide, size * tall);
-            unfold.Rotate(m.ChuteRot * 180.0 / Math.PI);
-            unfold.Translate(hem.X, hem.Y);
-            MatrixTransform t = new MatrixTransform(unfold);
-            t.Freeze();
+            double cords = (ChuteTie.Y - ChuteHemY) * size * tall;
+            Matrix unfold = CanopyPlace(m, size * wide, size * tall,
+                tie.X + cords * Math.Sin(m.ChuteRot), tie.Y - cords * Math.Cos(m.ChuteRot));
 
             StreamGeometry lines = new StreamGeometry();
             using (StreamGeometryContext ctx = lines.Open())
             {
                 for (int i = 0; i < ChuteHem.Length; i++)
                 {
-                    Point p = unfold.Transform(ChuteHem[i]);
                     ctx.BeginFigure(tie, false, false);
-                    double sag = down ? m.ChuteTip * Math.Max(0, 60 * size - Hypot(p.X - tie.X, p.Y - tie.Y)) : 0;
-                    double midY = 0.5 * (p.Y + tie.Y) + sag;
-                    if (down) midY = Math.Min(midY, m.ChuteGround);
-                    ctx.QuadraticBezierTo(new Point(0.5 * (p.X + tie.X), midY), p, true, false);
+                    ctx.LineTo(unfold.Transform(ChuteHem[i]), true, false);
                 }
             }
             lines.Freeze();
 
-            if (down) dc.PushOpacity(Clamp(3 * m.ChuteLoose, 0, 1));
+            MatrixTransform t = new MatrixTransform(unfold);
+            t.Freeze();
             dc.DrawGeometry(null, ChuteCordPen, lines);
             dc.PushTransform(t);
             dc.DrawGeometry(ChuteBrush, null, ChuteCanopy);
             dc.DrawGeometry(null, ChuteRibPen, ChuteRibs);
             dc.DrawGeometry(null, ChuteRimPen, ChuteCanopy);
             dc.Pop();
-            if (down) dc.Pop();
+        }
+
+        // Puts the canopy with the middle of its hem at x, y
+        private static Matrix CanopyPlace(Monster m, double sx, double sy, double x, double y)
+        {
+            Matrix place = Matrix.Identity;
+            place.Translate(0, -ChuteHemY);
+            place.Scale(sx, sy);
+            place.Rotate(m.ChuteRot * 180.0 / Math.PI);
+            place.Translate(x, y);
+            return place;
+        }
+
+        // Every point moves from its place on the canopy to its place in the heap of cloth, then into the pack
+        private static void DrawLandedChute(DrawingContext dc, Monster m, double size)
+        {
+            double wide, tall;
+            ChuteShape(m, out wide, out tall);
+            Matrix canopy = CanopyPlace(m, size * m.ChuteWide, size * tall, m.ChuteX, m.ChuteY);
+
+            double packed = Ease(m.ChutePack / 0.45);
+            double lift = Ease((m.ChutePack - 0.42) / 0.3);        // up onto its back
+            double small = 1 - Ease((m.ChutePack - 0.8) / 0.2);    // and away
+            double full = ClothLength * size * (1 - 0.7 * packed);
+            double pull = Clamp((m.ChuteTailX - m.ChuteHeadX) / full, -1, 1);
+            double width = full * Math.Max(0.35 + 0.65 * packed, Math.Abs(pull));
+            double left = 0.5 * (m.ChuteHeadX + m.ChuteTailX) - 0.5 * width;
+            double flat = size * (0.35 + 0.65 * Math.Min(1, 1.5 * m.ChuteLoose));      // settles once it is loose
+            double middle = left + 0.5 * width;
+            double hopX = (m.ChuteEndX - middle) * lift;
+            double hopY = (m.ChuteEndY + size - m.ChuteY) * lift - 20 * size * Math.Sin(Math.PI * lift);
+
+            // The air leaves from the head end first
+            Func<double, double> limp = delegate(double u)
+            {
+                double far = m.ChuteSide > 0 ? u : 1 - u;
+                return Ease(1.7 * m.ChuteTip - 0.25 - 0.45 * far);
+            };
+            Func<Point, Point> stow = delegate(Point p)
+            {
+                return new Point(middle + hopX + (p.X - middle) * small, m.ChuteY + hopY + (p.Y - m.ChuteY) * small);
+            };
+            Func<double, double, Point> heap = delegate(double u, double h)
+            {
+                // rumpled cloth, or a neat round bundle once packed
+                double round = 12 * Math.Sqrt(Math.Max(0, Math.Sin(Math.PI * u)));
+                double top = ClothTop(u, pull, m.ChuteRipple);
+                return new Point(left + u * width, m.ChuteY - h * flat * (top + (round - top) * packed));
+            };
+
+            StreamGeometry cloth = new StreamGeometry();
+            using (StreamGeometryContext ctx = cloth.Open())
+            {
+                for (int i = 0; i < ChuteOutline.Length; i++)
+                {
+                    bool top = i <= ChuteTopPoints;
+                    double u = top ? (double)i / ChuteTopPoints : 1 - (double)(i - ChuteTopPoints) / ChuteHemPoints;
+                    Point down = top ? heap(u, 1) : heap(u, (0.1 + 0.1 * Math.Sin(38 * u + m.ChuteRipple)) * (1 - packed));
+                    Point p = stow(Blend(canopy.Transform(ChuteOutline[i]), down, limp(u)));
+                    if (i == 0) ctx.BeginFigure(p, true, true);
+                    else ctx.LineTo(p, true, true);
+                }
+            }
+            cloth.Freeze();
+
+            // The seams of the canopy turn into folds
+            StreamGeometry folds = new StreamGeometry();
+            using (StreamGeometryContext ctx = folds.Open())
+            {
+                for (int i = 1; i <= 5; i++)
+                {
+                    Point h = ChuteHem[i];
+                    double u = i / 6.0;
+                    double c = limp(u);
+                    double bend = 0.07 * Math.Sin(2.3 * i + 0.7 * m.ChuteRipple);
+                    ctx.BeginFigure(stow(Blend(canopy.Transform(new Point(0, -89.5)), heap(u + bend, 0.92), limp(0.5))), false, false);
+                    ctx.QuadraticBezierTo(stow(Blend(canopy.Transform(new Point(1.12 * h.X, -82)), heap(u - bend, 0.6), c)),
+                        stow(Blend(canopy.Transform(h), heap(u + 0.8 * bend, 0.25), c)), true, false);
+                }
+            }
+            folds.Freeze();
+
+            // Slack cords, gathered at the head of the cloth and trailing on the ground
+            StreamGeometry cords = new StreamGeometry();
+            using (StreamGeometryContext ctx = cords.Open())
+            {
+                Point tie = new Point(m.ChuteEndX, m.ChuteEndY);
+                double slack = Ease(1.6 * m.ChuteTip);
+                for (int i = 0; i < ChuteHem.Length; i++)
+                {
+                    Point gathered = new Point(m.ChuteHeadX + pull * size * (1 + 3 * i) * (1 - packed), m.ChuteY - size * (0.8 + 0.8 * ((3 * i) % 7) * (1 - packed)));
+                    Point p = stow(Blend(canopy.Transform(ChuteHem[i]), gathered, limp(i / 6.0)));
+                    double low = Math.Max(tie.Y, p.Y) + 9 * size;
+                    Point c1 = Blend(tie, p, 0.33), c2 = Blend(tie, p, 0.67);
+                    double sway = 2.2 * Math.Sin(1.9 * i + m.ChuteRipple) * slack * size;
+                    c1.Y = Math.Min(c1.Y + (low - c1.Y) * slack * (0.1 + 0.17 * i), m.ChuteGround - 1) + Math.Min(0, sway);
+                    c2.Y = Math.Min(c2.Y + (low - c2.Y) * slack * (0.15 + 0.14 * ((3 * i) % 7)), m.ChuteGround - 1) - Math.Abs(sway);
+                    ctx.BeginFigure(tie, false, false);
+                    ctx.BezierTo(c1, c2, p, true, false);
+                }
+            }
+            cords.Freeze();
+
+            dc.PushOpacity(Clamp(2 * m.ChuteLoose, 0, 1));
+            if (lift < 0.5) dc.DrawGeometry(null, ChuteCordPen, cords);
+            dc.DrawGeometry(ChuteBrush, ChuteClothPen, cloth);
+            if (packed < 0.8) dc.DrawGeometry(null, ChuteRibPen, folds);
+            else dc.DrawLine(ChuteCordPen, stow(heap(0.5, 1)), stow(heap(0.5, 0)));      // strapped up
+            dc.Pop();
         }
 
         private void DrawMonster(DrawingContext dc, Monster m)
