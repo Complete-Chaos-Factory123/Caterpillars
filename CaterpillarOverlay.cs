@@ -119,6 +119,36 @@ namespace CaterpillarOverlay
         public double ProgL;
     }
 
+    public enum DrinkPhase
+    {
+        Falling,    // the glass is dropping in
+        Fetch,      // the caterpillar leaves the screen to get its ramp
+        PushRamp,   // it pushes the ramp up to the glass with its head
+        Climb,      // it walks up the ramp
+        Sip,        // it drinks through the straw
+        Hop,        // it hops over the glass to the other side
+        PushOut     // it pushes the empty glass (and the ramp) off the screen
+    }
+
+    // One "embeverage" drink, from the glass falling to it being pushed off the screen
+    public class DrinkScene
+    {
+        public DrinkPhase Phase = DrinkPhase.Falling;
+        public Monster Drinker;
+        public bool Engaged;        // the drinker is in position for this phase (false again if it gets interrupted)
+        public int Side;            // screen edge the ramp comes from and the glass leaves by: -1 left, 1 right
+        public double X, Y, Vy;     // centre of the glass base
+        public double Sy = 1.0;
+        public double Level = 1.0;  // how full the glass is, 0 to 1
+        public double RampX;        // upright face of the ramp, next to the glass
+        public double RampH;
+        public bool RampOut;        // the ramp has been fetched
+        public Platform Ground;     // the taskbar, or null for the bottom of the screen
+        public double GroundY;
+        public double T;
+        public double MoveSpd;      // how fast the drinker is walking, for its legs
+    }
+
     public class Particle
     {
         public double X, Y, Vx, Vy, Gy, Life, MaxLife, Phase, Size, Rot, RotSpd;
@@ -140,8 +170,8 @@ namespace CaterpillarOverlay
         public double X, Y, Vx, Vy;
         public int Dir = 1;
         public int VDir = -1;
-        public string State = "walk"; // walk, idle, jump, cry, eat, drag, sleep
-        public string Mood = "happy"; // happy, pleased, meh, sad, eat, sleep
+        public string State = "walk"; // walk, idle, jump, cry, eat, drag, sleep, drink
+        public string Mood = "happy"; // happy, pleased, meh, sad, eat, sleep, sip
         public double Timer;
         public Platform Plat;
         public Platform Target;
@@ -2146,6 +2176,9 @@ namespace CaterpillarOverlay
         private readonly List<FoodItem> _subs = new List<FoodItem>();
         private double _appleTimer = 360;
 
+        private DrinkScene _drink;
+        private int _drinksWaiting;
+
         private readonly List<Particle> _particles = new List<Particle>();
 
         private OverlayCanvas _canvas;
@@ -2175,6 +2208,7 @@ namespace CaterpillarOverlay
         private double _lastMs;
         private double _lastTopmostMs;
         private double _tickCount;
+        private TimeSpan _lastRenderingTime = TimeSpan.MinValue;
 
         private double _mouseX = -9999;
         private double _mouseY = -9999;
@@ -2207,6 +2241,7 @@ namespace CaterpillarOverlay
         private readonly Color[] _subCrumbColors;
         private readonly Color[] _appleCrumbColors;
         private readonly Color[] _sparkleGoldColors;
+        private readonly Color[] _drinkDropColors;
 
         private static readonly double[] SubBiteCutX = { 74, 50, 16, -32 };
         private static readonly double[] SubEatOffset = { 86, 74, 50, 16, -28 };
@@ -2264,6 +2299,10 @@ namespace CaterpillarOverlay
             {
                 Colors.White, Hex("#fff7b2"), Hex("#ffe680"), Hex("#ffd6f5")
             };
+            _drinkDropColors = new Color[]
+            {
+                Hex("#f0b65a"), Hex("#ead29a"), Hex("#ffcf80")
+            };
 
             BuildUI();
             InitTaskbarWidget();
@@ -2304,6 +2343,13 @@ namespace CaterpillarOverlay
                 Dispatcher.BeginInvoke(new Action(delegate { if (_enabled) SpawnSub(null); }));
             };
             cms.Items.Add(feedItem);
+
+            Forms.ToolStripMenuItem drinkItem = new Forms.ToolStripMenuItem("embeverage");
+            drinkItem.Click += delegate(object s, EventArgs e)
+            {
+                Dispatcher.BeginInvoke(new Action(OrderDrink));
+            };
+            cms.Items.Add(drinkItem);
 
             _trayToggleItem = new Forms.ToolStripMenuItem("Turn OFF");
             _trayToggleItem.Click += delegate(object s, EventArgs e)
@@ -2584,6 +2630,17 @@ namespace CaterpillarOverlay
             _hudExtras = new StackPanel();
             _hudExtras.Orientation = Orientation.Vertical;
             _hudExtras.Margin = new Thickness(0, 7, 0, 0);
+
+            Button drinkBtn = MakePillButton("embeverage", "#ffe3b8", "#eeb765", "#5a3a10");
+            drinkBtn.Height = 28;
+            drinkBtn.Margin = new Thickness(0, 0, 0, 7);
+            drinkBtn.HorizontalAlignment = HorizontalAlignment.Center;
+            drinkBtn.ToolTip = "Drop a drink (extra clicks line up more drinks)";
+            drinkBtn.Click += delegate(object s, RoutedEventArgs e)
+            {
+                OrderDrink();
+            };
+            _hudExtras.Children.Add(drinkBtn);
 
             StackPanel swatchRow = new StackPanel();
             swatchRow.Orientation = Orientation.Horizontal;
@@ -2997,6 +3054,7 @@ namespace CaterpillarOverlay
                     _canvas.ReleaseMouseCapture();
                 }
                 ReleaseFromFood(existing);
+                if (_drink != null && _drink.Drinker == existing) _drink.Drinker = null;   // another one takes over
                 _activeByKey.Remove(key);
                 _monsterList.Remove(existing);
             }
@@ -3312,7 +3370,7 @@ namespace CaterpillarOverlay
 
         private void FinishSub(FoodItem food)
         {
-            SpawnCrumbs(food.X, food.Y - 14, 12, true);
+            SpawnCrumbs(food.X, food.Y - 14, 12, _subCrumbColors);
             _subs.Remove(food);
             for (int i = 0; i < food.Eaters.Count; i++)
             {
@@ -3456,6 +3514,14 @@ namespace CaterpillarOverlay
 
         private void OnCompositionRendering(object sender, EventArgs e)
         {
+            // WPF can raise this more than once for the same frame; one update and redraw is enough
+            RenderingEventArgs re = e as RenderingEventArgs;
+            if (re != null)
+            {
+                if (re.RenderingTime == _lastRenderingTime) return;
+                _lastRenderingTime = re.RenderingTime;
+            }
+
             double now = _clock.Elapsed.TotalMilliseconds;
             if (now - _lastTopmostMs > 450 && _overlayHwnd != IntPtr.Zero)
             {
@@ -3492,6 +3558,7 @@ namespace CaterpillarOverlay
 
             UpdateSubs(d);
             UpdateApple(d);
+            UpdateDrink(d);
 
             for (int i = 0; i < _monsterList.Count; i++)
             {
@@ -3593,7 +3660,7 @@ namespace CaterpillarOverlay
                                 sub.Falling = false;
                                 sub.Vy = 0;
                                 sub.Sy = 0.72;
-                                SpawnCrumbs(sub.X, sub.Y, 6, true);
+                                SpawnCrumbs(sub.X, sub.Y, 6, _subCrumbColors);
                                 ResetAllFoodTrackers();
                             }
                         }
@@ -3609,7 +3676,7 @@ namespace CaterpillarOverlay
                         sub.Falling = false;
                         sub.Vy = 0;
                         sub.Sy = 0.72;
-                        SpawnCrumbs(sub.X, sub.Y, 6, true);
+                        SpawnCrumbs(sub.X, sub.Y, 6, _subCrumbColors);
                         ResetAllFoodTrackers();
                     }
                 }
@@ -3808,6 +3875,297 @@ namespace CaterpillarOverlay
             ResetAllFoodTrackers();
         }
 
+        // ==================== EMBEVERAGE: THE DRINK AND ITS RAMP ====================
+
+        // Sizes are in art units (multiply by DrinkScale for pixels). Everything is measured outwards
+        // from the glass towards the side the ramp is on.
+        private const double DrinkScale = 1.08;
+        private const double StrawTipX = 18, StrawTipY = 50;
+        private const double RampGap = 19;             // glass centre to the upright face of the ramp
+        private const double RampFlat = 74, RampLen = 146;
+        private const double SipMouthX = 32.8, SipMouthY = 22;   // mouth position on a sipping caterpillar
+        private const int MaxDrinksWaiting = 5;
+
+        private void OrderDrink()
+        {
+            if (_enabled && _drinksWaiting < MaxDrinksWaiting) _drinksWaiting++;
+        }
+
+        private void StartDrink()
+        {
+            // stay clear of the menu when it is open, because it would hide the whole thing
+            int side = _rng.NextDouble() < 0.5 ? -1 : 1;
+            if (_menuVisible) side = _screenW - _hudRight - 0.5 * _hudPanel.ActualWidth > 0.5 * _screenW ? -1 : 1;
+
+            double fromEdge = Math.Min(0.45 * _screenW, 240 + 180 * _rng.NextDouble());
+            _drink = new DrinkScene
+            {
+                Side = side,
+                X = side > 0 ? _screenW - fromEdge : fromEdge,
+                Y = -20,
+                Vy = 1.6
+            };
+            _drink.Ground = FindDrinkGround(side);
+            _drink.GroundY = DrinkGroundTarget(_drink);
+        }
+
+        // The glass needs a surface that runs right up to the screen edge: the taskbar, or else the floor (null)
+        private Platform FindDrinkGround(int side)
+        {
+            Platform best = null;
+            for (int i = 0; i < _platforms.Count; i++)
+            {
+                Platform p = _platforms[i];
+                if (p.Y < 0.8 * _screenH || p.Width < 0.5 * _screenW) continue;
+                if (side < 0 ? p.Left > 12 : p.Right < _screenW - 12) continue;
+                if (best == null || p.Width > best.Width) best = p;
+            }
+            return best;
+        }
+
+        private double DrinkGroundTarget(DrinkScene s) { return s.Ground != null ? s.Ground.Y : _screenH - 4; }
+
+        private Monster FindDrinker(DrinkScene s)
+        {
+            Monster best = null;
+            double bestScore = 1e9;
+            for (int i = 0; i < _monsterList.Count; i++)
+            {
+                Monster m = _monsterList[i];
+                if (m.State == "drag") continue;
+                double score = Hypot(m.X - s.X, m.Y - s.Y);
+                if (m.State == "eat" || m.State == "sleep" || m.State == "cry") score += 800;   // busy ones only if they must
+                if (score < bestScore) { bestScore = score; best = m; }
+            }
+            return best;
+        }
+
+        // Height of the ramp at x, 0 when x is not on it
+        private static double RampHeightAt(DrinkScene s, double x)
+        {
+            double q = (x - s.RampX) * s.Side / DrinkScale;
+            if (q < 0 || q >= RampLen) return 0;
+            return q <= RampFlat ? s.RampH : s.RampH * (RampLen - q) / (RampLen - RampFlat);
+        }
+
+        private void UpdateDrink(double d)
+        {
+            if (_drink == null)
+            {
+                if (_drinksWaiting == 0) return;
+                _drinksWaiting--;
+                StartDrink();
+            }
+
+            DrinkScene s = _drink;
+            s.MoveSpd = 0;
+            s.Sy += (1.0 - s.Sy) * Math.Min(1.0, 0.2 * d);
+
+            Platform ground = RefreshPlatform(s.Ground);
+            s.Ground = ground ?? FindDrinkGround(s.Side);
+            s.GroundY += (DrinkGroundTarget(s) - s.GroundY) * Math.Min(1.0, 0.3 * d);
+
+            if (s.Phase == DrinkPhase.Falling)
+            {
+                s.Vy = Math.Min(13.0, s.Vy + 0.46 * d);
+                s.Y += s.Vy * d;
+                if (s.Y < s.GroundY) return;
+                s.Y = s.GroundY;
+                s.Sy = 0.82;
+                SpawnCrumbs(s.X, s.Y - 50 * DrinkScale, s.Vy > 5 ? 8 : 3, _drinkDropColors);
+                if (s.Vy > 5) { s.Vy *= -0.3; return; }
+                s.Phase = DrinkPhase.Fetch;
+            }
+            s.Y = s.GroundY;
+
+            if (s.Drinker == null)
+            {
+                s.Engaged = false;
+                s.Drinker = FindDrinker(s);
+                if (s.Drinker == null) return;     // nobody about: the drink waits
+            }
+
+            Monster m = s.Drinker;
+            double ms = 1.08 * m.SizeScale;
+
+            // the flat top is just high enough for this caterpillar's mouth to meet the straw
+            double rampH = StrawTipY - SipMouthY * ms / DrinkScale;
+            s.RampH = s.RampOut ? s.RampH + (rampH - s.RampH) * Math.Min(1.0, 0.1 * d) : rampH;
+
+            if (m.State != "drink" && !TryStartDrinking(s, m)) return;
+            UpdateDrinker(s, m, ms, d);
+        }
+
+        // Brings the drinker down to the ground and takes over from its normal behaviour once it is there
+        private bool TryStartDrinking(DrinkScene s, Monster m)
+        {
+            s.Engaged = false;
+            if (m.State == "drag" || m.State == "jump" || m.State == "cry") return false;
+
+            ReleaseFromFood(m);
+            if (Math.Abs(m.Y - s.GroundY) > 110)
+            {
+                LaunchJump(m, s.Ground ?? MakeFloorPlatform(), m.X, s.GroundY, false);
+                return false;
+            }
+            m.State = "drink";
+            m.Mood = "pleased";
+            m.Plat = null;
+            m.Target = null;
+            m.RouteHop = null;
+            m.LookDown = false;
+            m.FearT = 0;
+            return true;
+        }
+
+        private void UpdateDrinker(DrinkScene s, Monster m, double ms, double d)
+        {
+            int side = s.Side;
+            double edge = side > 0 ? _screenW : 0;
+            double pace = Math.Max(0.75, GetWalkMultiplier(m, true));
+            double pushSpd = 1.35 * pace;
+            double behindRamp = side * (RampLen * DrinkScale + 16 * ms);   // from the ramp face to a caterpillar pushing it
+            double tilt = 0;
+            bool onRamp = false;
+
+            m.Mood = "pleased";
+
+            switch (s.Phase)
+            {
+                case DrinkPhase.Fetch:
+                    s.RampX = edge + side * 12;
+                    if (!WalkDrinker(s, m, s.RampX + behindRamp, pace, d)) break;
+                    s.T += d;
+                    if (s.T > 20) SetDrinkPhase(s, DrinkPhase.PushRamp, true);
+                    break;
+
+                case DrinkPhase.PushRamp:
+                    s.RampOut = true;
+                    if (!s.Engaged)
+                    {
+                        s.Engaged = WalkDrinker(s, m, s.RampX + behindRamp, pace, d);
+                        break;
+                    }
+                    double restX = s.X + side * RampGap * DrinkScale;
+                    double left = Math.Abs(restX - s.RampX);
+                    s.MoveSpd = pushSpd;
+                    s.RampX -= side * Math.Min(left, pushSpd * d);
+                    m.X = s.RampX + behindRamp;
+                    m.Dir = -side;
+                    tilt = -side * 0.13;                       // head down, shoving
+                    if (left <= pushSpd * d)
+                    {
+                        s.Sy = 0.95;
+                        SetDrinkPhase(s, DrinkPhase.Climb, true);
+                    }
+                    break;
+
+                case DrinkPhase.Climb:
+                    if (!s.Engaged)
+                    {
+                        s.Engaged = WalkDrinker(s, m, s.RampX + behindRamp, pace, d);
+                        break;
+                    }
+                    onRamp = true;
+                    if (WalkDrinker(s, m, s.X + side * (StrawTipX * DrinkScale + SipMouthX * ms), 0.7 * pace, d))
+                        SetDrinkPhase(s, DrinkPhase.Sip, true);
+                    break;
+
+                case DrinkPhase.Sip:
+                    if (!s.Engaged) { SetDrinkPhase(s, DrinkPhase.Climb, false); break; }
+                    onRamp = true;
+                    m.Dir = -side;
+                    if (s.Level > 0)
+                    {
+                        m.Mood = "sip";
+                        double gulp = 1.0 + 0.8 * Math.Sin(0.2 * _tickCount);
+                        s.Level = Math.Max(0, s.Level - gulp * d / (m.Has(TraitFlags.Foodie) ? 190.0 : 280.0));
+                        m.Sy = 1.0 + 0.03 * Math.Sin(0.2 * _tickCount);
+                        break;
+                    }
+                    s.T += d;                                  // a moment to enjoy it
+                    if (s.T > 45)
+                    {
+                        m.Sy = 1.16;
+                        SetDrinkPhase(s, DrinkPhase.Hop, true);
+                    }
+                    break;
+
+                case DrinkPhase.Hop:
+                    if (!s.Engaged) { SetDrinkPhase(s, DrinkPhase.PushOut, false); break; }
+                    s.T += d / 48.0;
+                    double t = Math.Min(1.0, s.T);
+                    double fromX = side * (StrawTipX * DrinkScale + SipMouthX * ms);
+                    m.X = s.X + fromX + (-side * 76 - fromX) * t;
+                    m.Y = s.GroundY - s.RampH * DrinkScale * (1 - t) - 300 * t * (1 - t);
+                    m.Rot = 0;
+                    if (t >= 1.0)
+                    {
+                        m.Sy = 0.78;
+                        SetDrinkPhase(s, DrinkPhase.PushOut, false);
+                    }
+                    return;
+
+                case DrinkPhase.PushOut:
+                    double pushX = -side * (12 * DrinkScale + 36.5 * ms);
+                    if (!s.Engaged)
+                    {
+                        s.Engaged = WalkDrinker(s, m, s.X + pushX, pace, d);
+                        break;
+                    }
+                    s.MoveSpd = pushSpd;
+                    s.X += side * pushSpd * d;
+                    s.RampX = s.X + side * RampGap * DrinkScale;
+                    m.X = s.X + pushX;
+                    m.Dir = side;
+                    if ((s.X - edge) * side > 24 * DrinkScale)
+                    {
+                        _drink = null;
+                        m.State = "idle";
+                        m.Timer = 55;
+                        m.Rot = 0;
+                        m.Plat = s.Ground;
+                        m.Y = DrinkGroundTarget(s);
+                        return;
+                    }
+                    break;
+            }
+
+            // stand on whatever is underfoot, leaning with the slope
+            double y = s.GroundY;
+            if (onRamp)
+            {
+                double reach = 26 * ms;
+                double hl = RampHeightAt(s, m.X - reach);
+                double hr = RampHeightAt(s, m.X + reach);
+                y -= Math.Max(0.5 * (hl + hr), RampHeightAt(s, m.X)) * DrinkScale;
+                tilt = Math.Atan2((hl - hr) * DrinkScale, 2 * reach);
+            }
+            double ease = Math.Min(1.0, 0.35 * d);
+            m.Y += (y - m.Y) * ease;
+            m.Rot += (tilt - m.Rot) * ease;
+        }
+
+        private static void SetDrinkPhase(DrinkScene s, DrinkPhase phase, bool engaged)
+        {
+            s.Phase = phase;
+            s.Engaged = engaged;
+            s.T = 0;
+        }
+
+        // Walks the drinker towards x (which may be off the screen), hurrying when it is far; true once it is there
+        private static bool WalkDrinker(DrinkScene s, Monster m, double x, double pace, double d)
+        {
+            double dx = x - m.X;
+            double dist = Math.Abs(dx);
+            if (dist < 0.5) return true;
+            m.Dir = dx > 0 ? 1 : -1;
+            s.MoveSpd = 1.8 * pace * Clamp(dist / 300.0, 1.0, 2.4);
+            double step = s.MoveSpd * d;
+            m.X = step >= dist ? x : m.X + m.Dir * step;
+            return step >= dist;
+        }
+
         private void ResetAllFoodTrackers()
         {
             for (int i = 0; i < _monsterList.Count; i++)
@@ -3907,6 +4265,13 @@ namespace CaterpillarOverlay
             else if (food == null) { m.FoodT = 0; m.RouteHop = null; }
 
             m.Sy += (1.0 - m.Sy) * Math.Min(1.0, 0.18 * d);
+
+            if (m.State == "drink")
+            {
+                // UpdateDrink moves it; only its legs are left to do here
+                AnimateLegs(m, d, _drink != null ? _drink.MoveSpd : 0);
+                return;
+            }
 
             double mdx = m.X - _mouseX;
             double mdy = (m.Y - 22 * m.SizeScale) - _mouseY;
@@ -4079,7 +4444,7 @@ namespace CaterpillarOverlay
                             if (sd > 0) { if (food.Bites < b + 1) food.Bites = b + 1; }
                             else if (food.BitesL < b + 1) food.BitesL = b + 1;
                             m.Sy = m.Has(TraitFlags.Foodie) ? 0.82 : 0.88;
-                            SpawnCrumbs(food.X + sd * SubBiteCutX[b], food.Y - 16, 7, true);
+                            SpawnCrumbs(food.X + sd * SubBiteCutX[b], food.Y - 16, 7, _subCrumbColors);
                             if (SubRemaining(food) <= SubMinRemaining) finished = true;
                         }
                     }
@@ -4115,17 +4480,17 @@ namespace CaterpillarOverlay
                     {
                         food.Bites = 1;
                         m.Sy = 0.9;
-                        SpawnCrumbs(food.X, food.Y, 5, false);
+                        SpawnCrumbs(food.X, food.Y, 5, _appleCrumbColors);
                     }
                     else if (prevT < 115 && m.EatT >= 115)
                     {
                         food.Bites = 2;
                         m.Sy = 0.9;
-                        SpawnCrumbs(food.X, food.Y, 5, false);
+                        SpawnCrumbs(food.X, food.Y, 5, _appleCrumbColors);
                     }
                     else if (m.EatT >= 185)
                     {
-                        SpawnCrumbs(food.X, food.Y, 7, false);
+                        SpawnCrumbs(food.X, food.Y, 7, _appleCrumbColors);
                         _apple = null;
                         ResetAllFoodTrackers();
                         _appleTimer = 2400 + _rng.Next(2000);
@@ -4594,6 +4959,11 @@ namespace CaterpillarOverlay
                 }
             }
 
+            AnimateLegs(m, d, moveSpd);
+        }
+
+        private static void AnimateLegs(Monster m, double d, double moveSpd)
+        {
             double legCadence = m.Has(TraitFlags.Child) ? 1.25 : 1.0;
             for (int i = 0; i < 11; i++)
             {
@@ -4605,7 +4975,7 @@ namespace CaterpillarOverlay
                     leg.Dx = 3.8 * Math.Sin(6.283 * leg.Ph);
                     leg.Lift = 3.2 * Math.Abs(Math.Cos(6.283 * leg.Ph));
                 }
-                else if (m.State == "walk" || (m.State == "eat" && moveSpd > 0))
+                else if (m.State == "walk" || ((m.State == "eat" || m.State == "drink") && moveSpd > 0))
                 {
                     leg.Ph += 0.045 * d * moveSpd * leg.Sp * legCadence;
                     leg.Ph -= Math.Floor(leg.Ph);
@@ -5041,6 +5411,12 @@ namespace CaterpillarOverlay
                 ay = t.Y;
             }
 
+            LaunchJump(m, t, ax, ay, m.Has(TraitFlags.Bouncy) && food == null);
+            return true;
+        }
+
+        private void LaunchJump(Monster m, Platform t, double ax, double ay, bool bounce)
+        {
             ax = Clamp(ax, 36, _screenW - 36);
             double dx = ax - m.X;
             double gr = GetJumpGravity(m, false);
@@ -5052,7 +5428,7 @@ namespace CaterpillarOverlay
             double totalT = -vy0 / gr + Math.Sqrt(2 * fall / gr);
 
             m.JumpGrav = gr;
-            m.BouncesLeft = (m.Has(TraitFlags.Bouncy) && food == null) ? (1 + _rng.Next(2)) : 0;
+            m.BouncesLeft = bounce ? (1 + _rng.Next(2)) : 0;
             m.FromPlatId = m.Plat != null ? m.Plat.Id : 0;
             m.Target = t.IsFloor ? null : t;
             m.ToFloor = t.IsFloor;
@@ -5071,7 +5447,6 @@ namespace CaterpillarOverlay
             m.LookDown = false;
             m.FetchCd = 22;
             m.RouteHop = null;
-            return true;
         }
 
         private bool TryRandomJump(Monster m, bool preferUp, bool fleeing)
@@ -5266,9 +5641,8 @@ namespace CaterpillarOverlay
             if (m.RecentIds.Count > 5) m.RecentIds.RemoveAt(0);
         }
 
-        private void SpawnCrumbs(double x, double y, int count, bool isSub)
+        private void SpawnCrumbs(double x, double y, int count, Color[] pal)
         {
-            Color[] pal = isSub ? _subCrumbColors : _appleCrumbColors;
             for (int i = 0; i < count; i++)
             {
                 _particles.Add(new Particle
@@ -5336,13 +5710,120 @@ namespace CaterpillarOverlay
                 DrawSub(dc, _subs[i]);
             }
 
+            if (_drink != null && _drink.RampOut) DrawRamp(dc, _drink);
+
             for (int i = 0; i < _monsterList.Count; i++)
             {
                 DrawMonster(dc, _monsterList[i]);
             }
 
+            if (_drink != null) DrawDrink(dc, _drink);     // in front, so the straw reaches the mouth
+
             DrawParticles(dc);
         }
+
+        // Builds a frozen shape. Shapes that never change are kept in static fields and reused every frame.
+        private static StreamGeometry Shape(Action<StreamGeometryContext> draw)
+        {
+            StreamGeometry g = new StreamGeometry();
+            using (StreamGeometryContext ctx = g.Open()) draw(ctx);
+            g.Freeze();
+            return g;
+        }
+
+        private static Transform Place(double x, double y, double sx, double sy)
+        {
+            MatrixTransform t = new MatrixTransform(sx, 0, 0, sy, x, y);
+            t.Freeze();
+            return t;
+        }
+
+        // Frozen brushes by colour, for particles
+        private readonly Dictionary<Color, SolidColorBrush> _brushes = new Dictionary<Color, SolidColorBrush>();
+
+        private SolidColorBrush BrushFor(Color c)
+        {
+            SolidColorBrush b;
+            if (!_brushes.TryGetValue(c, out b))
+            {
+                b = new SolidColorBrush(c);
+                b.Freeze();
+                _brushes[c] = b;
+            }
+            return b;
+        }
+
+        private static readonly StreamGeometry BodyShape = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-32, -40), true, true);
+            ctx.LineTo(new Point(-27, -40), true, false);
+            ctx.BezierTo(new Point(-20, -39), new Point(-16, -26), new Point(-11, -25), true, false);
+            ctx.LineTo(new Point(31, -22), true, false);
+            ctx.QuadraticBezierTo(new Point(36.5, -21), new Point(38, -15.5), true, false);
+            ctx.QuadraticBezierTo(new Point(37.5, -10), new Point(30, -5.5), true, false);
+            ctx.LineTo(new Point(-21, -9), true, false);
+            ctx.BezierTo(new Point(-30, -11), new Point(-36, -18), new Point(-37.5, -25.5), true, false);
+            ctx.BezierTo(new Point(-37.5, -34), new Point(-36, -40), new Point(-32, -40), true, false);
+        });
+
+        private static readonly StreamGeometry HappyMouth = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-34.2, -24.2), false, false);
+            ctx.QuadraticBezierTo(new Point(-28.8, -20.5), new Point(-24, -27.2), true, false);
+        });
+
+        private static readonly StreamGeometry MehMouth = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-33.5, -23.8), false, false);
+            ctx.LineTo(new Point(-31.8, -25.4), true, false);
+            ctx.LineTo(new Point(-30.5, -24.3), true, false);
+            ctx.LineTo(new Point(-28.9, -26.4), true, false);
+            ctx.LineTo(new Point(-27.2, -25.3), true, false);
+            ctx.LineTo(new Point(-25.5, -27.1), true, false);
+            ctx.LineTo(new Point(-23.8, -26.2), true, false);
+            ctx.LineTo(new Point(-21.8, -27.9), true, false);
+        });
+
+        private static readonly StreamGeometry PleasedMouth = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-34, -24.5), true, true);
+            ctx.LineTo(new Point(-24.2, -28.2), true, false);
+            ctx.BezierTo(new Point(-23.8, -20.8), new Point(-31.5, -20), new Point(-34, -24.5), true, false);
+        });
+
+        private static readonly StreamGeometry SadMouth = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-32.8, -21.8), false, false);
+            ctx.BezierTo(new Point(-33, -27.5), new Point(-24.2, -27.5), new Point(-24.2, -21.5), true, false);
+        });
+
+        private static readonly StreamGeometry SipMouth = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-31.6, -21.6), false, false);
+            ctx.QuadraticBezierTo(new Point(-28.2, -23.4), new Point(-28.8, -28), true, false);
+        });
+
+        private static readonly StreamGeometry ClosedEyes = Shape(delegate(StreamGeometryContext ctx)
+        {
+            ctx.BeginFigure(new Point(-35.6, -28.4), false, false);
+            ctx.QuadraticBezierTo(new Point(-33.4, -25.8), new Point(-31.2, -28.2), true, false);
+            ctx.BeginFigure(new Point(-30.1, -32.6), false, false);
+            ctx.QuadraticBezierTo(new Point(-26, -28.6), new Point(-21.9, -32.4), true, false);
+        });
+
+        private static readonly StreamGeometry TearEye1 = MakeArcChord(-33.4, -28.1, 2.35, 2.35, 0.45, 2.7);
+        private static readonly StreamGeometry TearEye2 = MakeArcChord(-26.0, -32.3, 4.45, 4.45, 0.25, 2.9);
+        private static readonly Transform TongueTilt = MakeTongueTilt();
+
+        private static Transform MakeTongueTilt()
+        {
+            RotateTransform t = new RotateTransform(-12.6, -28.8, -23.2);
+            t.Freeze();
+            return t;
+        }
+
+        // Antennae only move while eating and sleeping; the other moods share one shape each
+        private readonly Dictionary<string, StreamGeometry> _antennae = new Dictionary<string, StreamGeometry>();
 
         private void DrawMonster(DrawingContext dc, Monster m)
         {
@@ -5354,25 +5835,15 @@ namespace CaterpillarOverlay
             double sx = m.Dir == -1 ? scale : -scale;
             double sy = scale * m.Sy * (m.Mood == "eat" ? (1 + 0.025 * breath) : (m.Mood == "sleep" ? (1 + 0.035 * breath) : 1.0));
 
-            dc.PushTransform(new TranslateTransform(m.X + shiver, m.Y));
-            dc.PushTransform(new RotateTransform(m.Rot * 180.0 / Math.PI));
-            dc.PushTransform(new ScaleTransform(sx, sy));
+            Matrix place = Matrix.Identity;
+            place.Scale(sx, sy);
+            place.Rotate(m.Rot * 180.0 / Math.PI);
+            place.Translate(m.X + shiver, m.Y);
+            MatrixTransform placeTransform = new MatrixTransform(place);
+            placeTransform.Freeze();
+            dc.PushTransform(placeTransform);
 
-            StreamGeometry body = new StreamGeometry();
-            using (StreamGeometryContext ctx = body.Open())
-            {
-                ctx.BeginFigure(new Point(-32, -40), true, true);
-                ctx.LineTo(new Point(-27, -40), true, false);
-                ctx.BezierTo(new Point(-20, -39), new Point(-16, -26), new Point(-11, -25), true, false);
-                ctx.LineTo(new Point(31, -22), true, false);
-                ctx.QuadraticBezierTo(new Point(36.5, -21), new Point(38, -15.5), true, false);
-                ctx.QuadraticBezierTo(new Point(37.5, -10), new Point(30, -5.5), true, false);
-                ctx.LineTo(new Point(-21, -9), true, false);
-                ctx.BezierTo(new Point(-30, -11), new Point(-36, -18), new Point(-37.5, -25.5), true, false);
-                ctx.BezierTo(new Point(-37.5, -34), new Point(-36, -40), new Point(-32, -40), true, false);
-            }
-            body.Freeze();
-            dc.DrawGeometry(m.BodyBrush, m.BorderPen, body);
+            dc.DrawGeometry(m.BodyBrush, m.BorderPen, BodyShape);
 
             StreamGeometry legsGeom = new StreamGeometry();
             using (StreamGeometryContext ctx = legsGeom.Open())
@@ -5393,8 +5864,6 @@ namespace CaterpillarOverlay
             DrawFace(dc, m, breath);
 
             dc.Pop();
-            dc.Pop();
-            dc.Pop();
         }
 
         private void DrawFace(DrawingContext dc, Monster m, double a)
@@ -5407,7 +5876,7 @@ namespace CaterpillarOverlay
                 ax1 = -34; ay1 = -40; cx1 = -31; cy1 = -46.5; ex1 = -25; ey1 = -42.5;
                 ax2 = -38; ay2 = -35; cx2 = -43; cy2 = -36; ex2 = -45.5; ey2 = -28;
             }
-            else if (m.Mood == "meh")
+            else if (m.Mood == "meh" || m.Mood == "sip")
             {
                 ax1 = -33; ay1 = -40; cx1 = -28; cy1 = -47.5; ex1 = -19.5; ey1 = -40;
                 ax2 = -38; ay2 = -32.5; cx2 = -45; cy2 = -34.5; ex2 = -44; ey2 = -22;
@@ -5431,31 +5900,28 @@ namespace CaterpillarOverlay
             Pen antPen = m.Mood == "eat" ? _eatAntPen : _blackPen19;
             Brush antBrush = m.Mood == "eat" ? _eatAntBrush : Brushes.Black;
 
-            StreamGeometry antGeom = new StreamGeometry();
-            using (StreamGeometryContext ctx = antGeom.Open())
+            bool moving = m.Mood == "eat" || m.Mood == "sleep";
+            StreamGeometry antGeom = null;
+            if (moving || !_antennae.TryGetValue(m.Mood, out antGeom))
             {
-                ctx.BeginFigure(new Point(ax1, ay1), false, false);
-                ctx.QuadraticBezierTo(new Point(cx1, cy1), new Point(ex1, ey1), true, false);
-                ctx.BeginFigure(new Point(ax2, ay2), false, false);
-                ctx.QuadraticBezierTo(new Point(cx2, cy2), new Point(ex2, ey2), true, false);
+                antGeom = new StreamGeometry();
+                using (StreamGeometryContext ctx = antGeom.Open())
+                {
+                    ctx.BeginFigure(new Point(ax1, ay1), false, false);
+                    ctx.QuadraticBezierTo(new Point(cx1, cy1), new Point(ex1, ey1), true, false);
+                    ctx.BeginFigure(new Point(ax2, ay2), false, false);
+                    ctx.QuadraticBezierTo(new Point(cx2, cy2), new Point(ex2, ey2), true, false);
+                }
+                antGeom.Freeze();
+                if (!moving) _antennae[m.Mood] = antGeom;
             }
-            antGeom.Freeze();
             dc.DrawGeometry(null, antPen, antGeom);
             dc.DrawEllipse(antBrush, null, new Point(ex1, ey1), 1.8, 1.8);
             dc.DrawEllipse(antBrush, null, new Point(ex2, ey2), 1.8, 1.8);
 
             if (m.Mood == "sleep")
             {
-                StreamGeometry closedEyes = new StreamGeometry();
-                using (StreamGeometryContext ctx = closedEyes.Open())
-                {
-                    ctx.BeginFigure(new Point(-35.6, -28.4), false, false);
-                    ctx.QuadraticBezierTo(new Point(-33.4, -25.8), new Point(-31.2, -28.2), true, false);
-                    ctx.BeginFigure(new Point(-30.1, -32.6), false, false);
-                    ctx.QuadraticBezierTo(new Point(-26, -28.6), new Point(-21.9, -32.4), true, false);
-                }
-                closedEyes.Freeze();
-                dc.DrawGeometry(null, _blackPen19, closedEyes);
+                dc.DrawGeometry(null, _blackPen19, ClosedEyes);
                 double mr = 1.55 + 0.45 * a;
                 dc.DrawEllipse(_mouthDark, _sleepMouthPen, new Point(-28.4, -24.4), mr, mr);
                 return;
@@ -5466,8 +5932,8 @@ namespace CaterpillarOverlay
 
             if (m.Mood == "sad")
             {
-                dc.DrawGeometry(_tearBrush, null, MakeArcChord(-33.4, -28.1, 2.35, 2.35, 0.45, 2.7));
-                dc.DrawGeometry(_tearBrush, null, MakeArcChord(-26.0, -32.3, 4.45, 4.45, 0.25, 2.9));
+                dc.DrawGeometry(_tearBrush, null, TearEye1);
+                dc.DrawGeometry(_tearBrush, null, TearEye2);
             }
 
             double pyOff = m.Mood == "sad" ? -0.8 : (m.LookDown ? 0.65 : 0);
@@ -5476,50 +5942,27 @@ namespace CaterpillarOverlay
 
             if (m.Mood == "happy")
             {
-                StreamGeometry g = new StreamGeometry();
-                using (StreamGeometryContext ctx = g.Open())
-                {
-                    ctx.BeginFigure(new Point(-34.2, -24.2), false, false);
-                    ctx.QuadraticBezierTo(new Point(-28.8, -20.5), new Point(-24, -27.2), true, false);
-                }
-                g.Freeze();
-                dc.DrawGeometry(null, _blackPen2, g);
+                dc.DrawGeometry(null, _blackPen2, HappyMouth);
             }
             else if (m.Mood == "meh")
             {
-                StreamGeometry g = new StreamGeometry();
-                using (StreamGeometryContext ctx = g.Open())
-                {
-                    ctx.BeginFigure(new Point(-33.5, -23.8), false, false);
-                    ctx.LineTo(new Point(-31.8, -25.4), true, false);
-                    ctx.LineTo(new Point(-30.5, -24.3), true, false);
-                    ctx.LineTo(new Point(-28.9, -26.4), true, false);
-                    ctx.LineTo(new Point(-27.2, -25.3), true, false);
-                    ctx.LineTo(new Point(-25.5, -27.1), true, false);
-                    ctx.LineTo(new Point(-23.8, -26.2), true, false);
-                    ctx.LineTo(new Point(-21.8, -27.9), true, false);
-                }
-                g.Freeze();
-                dc.DrawGeometry(null, _blackPen2, g);
+                dc.DrawGeometry(null, _blackPen2, MehMouth);
+            }
+            else if (m.Mood == "sip")
+            {
+                dc.DrawGeometry(null, _blackPen2, SipMouth);
+                dc.DrawEllipse(_mouthDark, _sleepMouthPen, new Point(-SipMouthX, -SipMouthY), 1.9, 1.9);
             }
             else if (m.Mood == "pleased")
             {
-                StreamGeometry g = new StreamGeometry();
-                using (StreamGeometryContext ctx = g.Open())
-                {
-                    ctx.BeginFigure(new Point(-34, -24.5), true, true);
-                    ctx.LineTo(new Point(-24.2, -28.2), true, false);
-                    ctx.BezierTo(new Point(-23.8, -20.8), new Point(-31.5, -20), new Point(-34, -24.5), true, false);
-                }
-                g.Freeze();
-                dc.DrawGeometry(_mouthDark, null, g);
+                dc.DrawGeometry(_mouthDark, null, PleasedMouth);
 
-                dc.PushTransform(new RotateTransform(-12.6, -28.8, -23.2));
+                dc.PushTransform(TongueTilt);
                 dc.DrawEllipse(_tongueBrush, null, new Point(-28.8, -23.2), 3.4, 1.4);
                 dc.Pop();
 
                 dc.DrawLine(_tongueLinePen, new Point(-29, -24.4), new Point(-28.5, -21.9));
-                dc.DrawGeometry(null, _blackPen2, g);
+                dc.DrawGeometry(null, _blackPen2, PleasedMouth);
             }
             else if (m.Mood == "eat")
             {
@@ -5537,77 +5980,189 @@ namespace CaterpillarOverlay
             }
             else
             {
-                StreamGeometry g = new StreamGeometry();
-                using (StreamGeometryContext ctx = g.Open())
-                {
-                    ctx.BeginFigure(new Point(-32.8, -21.8), false, false);
-                    ctx.BezierTo(new Point(-33, -27.5), new Point(-24.2, -27.5), new Point(-24.2, -21.5), true, false);
-                }
-                g.Freeze();
-                dc.DrawGeometry(null, _blackPen2, g);
+                dc.DrawGeometry(null, _blackPen2, SadMouth);
             }
+        }
+
+        // Apple artwork, built once: whole and bitten
+        private static readonly DrawingGroup[] _appleArt = new DrawingGroup[2];
+
+        private static DrawingGroup GetAppleArt(bool bitten)
+        {
+            int index = bitten ? 1 : 0;
+            if (_appleArt[index] != null) return _appleArt[index];
+
+            DrawingGroup group = new DrawingGroup();
+            using (DrawingContext dc = group.Open())
+            {
+                StreamGeometry stem = new StreamGeometry();
+                using (StreamGeometryContext ctx = stem.Open())
+                {
+                    ctx.BeginFigure(new Point(-0.5, -17.5), false, false);
+                    ctx.QuadraticBezierTo(new Point(-2, -23.5), new Point(-6.8, -24.5), true, false);
+                }
+                stem.Freeze();
+                dc.DrawGeometry(null, MakePen("#a87650", 2.6), stem);
+
+                Brush red = MakeBrush("#ee1f25");
+                Pen rim = MakePen("#df6b84", 2.4);
+
+                if (!bitten)
+                {
+                    StreamGeometry body = new StreamGeometry();
+                    using (StreamGeometryContext ctx = body.Open())
+                    {
+                        ctx.BeginFigure(new Point(0, -17.5), true, true);
+                        ctx.BezierTo(new Point(6.5, -22), new Point(12.5, -18), new Point(12, -10), true, false);
+                        ctx.BezierTo(new Point(11.5, -2.5), new Point(6.5, 0), new Point(0, -0.5), true, false);
+                        ctx.BezierTo(new Point(-6.5, 0), new Point(-11.5, -2.5), new Point(-12, -10), true, false);
+                        ctx.BezierTo(new Point(-12.5, -18), new Point(-6.5, -22), new Point(0, -17.5), true, false);
+                    }
+                    body.Freeze();
+                    dc.DrawGeometry(red, rim, body);
+                }
+                else
+                {
+                    StreamGeometry body = new StreamGeometry();
+                    using (StreamGeometryContext ctx = body.Open())
+                    {
+                        ctx.BeginFigure(new Point(0, -17.5), true, true);
+                        ctx.BezierTo(new Point(4, -20.5), new Point(8.2, -19.5), new Point(9.8, -17.2), true, false);
+                        ctx.QuadraticBezierTo(new Point(2.2, -11), new Point(9.2, -4.2), true, false);
+                        ctx.BezierTo(new Point(7.2, -1.2), new Point(4, 0), new Point(0, -0.5), true, false);
+                        ctx.BezierTo(new Point(-6.5, 0), new Point(-11.8, -2.5), new Point(-12, -10), true, false);
+                        ctx.BezierTo(new Point(-12.2, -17.5), new Point(-7, -21), new Point(-5, -19.8), true, false);
+                        ctx.QuadraticBezierTo(new Point(-2.5, -18.5), new Point(0, -17.5), true, false);
+                    }
+                    body.Freeze();
+                    dc.DrawGeometry(red, rim, body);
+
+                    StreamGeometry flesh = new StreamGeometry();
+                    using (StreamGeometryContext ctx = flesh.Open())
+                    {
+                        ctx.BeginFigure(new Point(9.4, -16.8), true, true);
+                        ctx.QuadraticBezierTo(new Point(2.4, -11), new Point(9, -4.5), true, false);
+                        ctx.QuadraticBezierTo(new Point(6.2, -10.8), new Point(9.4, -16.8), true, false);
+                    }
+                    flesh.Freeze();
+                    dc.DrawGeometry(MakeBrush("#ffef08"), MakePen("#f6e9b2", 2.0), flesh);
+                }
+            }
+            group.Freeze();
+            _appleArt[index] = group;
+            return group;
         }
 
         private void DrawApple(DrawingContext dc, FoodItem f)
         {
             double sc = f.Sc * (f.Bites == 2 ? 0.74 : 0.92);
-            dc.PushTransform(new TranslateTransform(f.X, f.Y));
-            dc.PushTransform(new ScaleTransform(f.Flip * sc, sc));
-
-            StreamGeometry stem = new StreamGeometry();
-            using (StreamGeometryContext ctx = stem.Open())
-            {
-                ctx.BeginFigure(new Point(-0.5, -17.5), false, false);
-                ctx.QuadraticBezierTo(new Point(-2, -23.5), new Point(-6.8, -24.5), true, false);
-            }
-            stem.Freeze();
-            dc.DrawGeometry(null, MakePen("#a87650", 2.6), stem);
-
-            Brush red = MakeBrush("#ee1f25");
-            Pen rim = MakePen("#df6b84", 2.4);
-
-            if (f.Bites == 0)
-            {
-                StreamGeometry body = new StreamGeometry();
-                using (StreamGeometryContext ctx = body.Open())
-                {
-                    ctx.BeginFigure(new Point(0, -17.5), true, true);
-                    ctx.BezierTo(new Point(6.5, -22), new Point(12.5, -18), new Point(12, -10), true, false);
-                    ctx.BezierTo(new Point(11.5, -2.5), new Point(6.5, 0), new Point(0, -0.5), true, false);
-                    ctx.BezierTo(new Point(-6.5, 0), new Point(-11.5, -2.5), new Point(-12, -10), true, false);
-                    ctx.BezierTo(new Point(-12.5, -18), new Point(-6.5, -22), new Point(0, -17.5), true, false);
-                }
-                body.Freeze();
-                dc.DrawGeometry(red, rim, body);
-            }
-            else
-            {
-                StreamGeometry body = new StreamGeometry();
-                using (StreamGeometryContext ctx = body.Open())
-                {
-                    ctx.BeginFigure(new Point(0, -17.5), true, true);
-                    ctx.BezierTo(new Point(4, -20.5), new Point(8.2, -19.5), new Point(9.8, -17.2), true, false);
-                    ctx.QuadraticBezierTo(new Point(2.2, -11), new Point(9.2, -4.2), true, false);
-                    ctx.BezierTo(new Point(7.2, -1.2), new Point(4, 0), new Point(0, -0.5), true, false);
-                    ctx.BezierTo(new Point(-6.5, 0), new Point(-11.8, -2.5), new Point(-12, -10), true, false);
-                    ctx.BezierTo(new Point(-12.2, -17.5), new Point(-7, -21), new Point(-5, -19.8), true, false);
-                    ctx.QuadraticBezierTo(new Point(-2.5, -18.5), new Point(0, -17.5), true, false);
-                }
-                body.Freeze();
-                dc.DrawGeometry(red, rim, body);
-
-                StreamGeometry flesh = new StreamGeometry();
-                using (StreamGeometryContext ctx = flesh.Open())
-                {
-                    ctx.BeginFigure(new Point(9.4, -16.8), true, true);
-                    ctx.QuadraticBezierTo(new Point(2.4, -11), new Point(9, -4.5), true, false);
-                    ctx.QuadraticBezierTo(new Point(6.2, -10.8), new Point(9.4, -16.8), true, false);
-                }
-                flesh.Freeze();
-                dc.DrawGeometry(MakeBrush("#ffef08"), MakePen("#f6e9b2", 2.0), flesh);
-            }
-
+            dc.PushTransform(Place(f.X, f.Y, f.Flip * sc, sc));
+            dc.DrawDrawing(GetAppleArt(f.Bites != 0));
             dc.Pop();
+        }
+
+        // ---------------------------------------------------------------- drink and ramp art
+
+        private const int DrinkLevels = 48;            // liquid heights drawn; the steps are too small to see
+        private static readonly DrawingGroup[] _drinkArt = new DrawingGroup[DrinkLevels + 1];
+        private static readonly Pen RampPen = MakePen("#880015", 2.6);
+        private StreamGeometry _rampShape;
+        private double _rampShapeH;
+
+        // The glass at a given liquid level, straw bending to the right. Each level is built once.
+        private static DrawingGroup GetDrinkArt(int level)
+        {
+            if (_drinkArt[level] != null) return _drinkArt[level];
+
+            Pen glassPen = MakePen("#c3c3c3", 2.7);
+            Pen strawPen = MakePen("#ffcde0", 3.5);
+            DrawingGroup group = new DrawingGroup();
+            using (DrawingContext dc = group.Open())
+            {
+                dc.DrawEllipse(MakeBrush("#d2e8e7"), glassPen, new Point(0.6, -2.9), 12.6, 2.6);
+                dc.DrawGeometry(MakeBrush("#dff6f6"), null, Shape(delegate(StreamGeometryContext ctx)
+                {
+                    ctx.BeginFigure(new Point(-14.4, -58), true, true);
+                    ctx.LineTo(new Point(11.4, -58), true, false);
+                    ctx.LineTo(new Point(9.6, -22), true, false);
+                    ctx.LineTo(new Point(8.4, -6.4), true, false);
+                    ctx.LineTo(new Point(-8, -6.4), true, false);
+                    ctx.LineTo(new Point(-12, -22), true, false);
+                }));
+                dc.DrawLine(strawPen, new Point(2.2, -53), new Point(-4.6, -9.6));
+
+                if (level > 0)
+                {
+                    double full = level / (double)DrinkLevels;
+                    double top = -7 - 41 * full;
+                    double wl = -8.4 - 5.2 * full;
+                    double wr = 8.2 + 2.2 * full;
+                    double mid = 0.5 * (wl + wr);
+                    SolidColorBrush juice = new SolidColorBrush(Color.FromArgb(120, 246, 168, 50));
+                    dc.DrawGeometry(juice, null, Shape(delegate(StreamGeometryContext ctx)
+                    {
+                        ctx.BeginFigure(new Point(wl, top), true, true);
+                        ctx.QuadraticBezierTo(new Point(0.5 * (wl + mid), top - 2.4), new Point(mid, top), true, false);
+                        ctx.QuadraticBezierTo(new Point(0.5 * (mid + wr), top + 2.0), new Point(wr, top), true, false);
+                        ctx.LineTo(new Point(8.2, -7), true, false);
+                        ctx.LineTo(new Point(-8, -7), true, false);
+                    }));
+                    dc.DrawGeometry(null, MakePen("#efba66", 2.0), Shape(delegate(StreamGeometryContext ctx)
+                    {
+                        ctx.BeginFigure(new Point(wl + 1, top), false, false);
+                        ctx.QuadraticBezierTo(new Point(0.5 * (wl + mid), top - 2.4), new Point(mid, top), true, false);
+                        ctx.QuadraticBezierTo(new Point(0.5 * (mid + wr), top + 2.0), new Point(wr - 1, top), true, false);
+                    }));
+                }
+
+                dc.DrawGeometry(null, glassPen, Shape(delegate(StreamGeometryContext ctx)
+                {
+                    ctx.BeginFigure(new Point(-14.6, -58), false, false);
+                    ctx.LineTo(new Point(-13.6, -36), true, false);
+                    ctx.LineTo(new Point(-12, -22), true, false);
+                    ctx.LineTo(new Point(-8.4, -6), true, false);
+                    ctx.BeginFigure(new Point(11.6, -58), false, false);
+                    ctx.LineTo(new Point(10.4, -34), true, false);
+                    ctx.LineTo(new Point(8.6, -6), true, false);
+                }));
+                dc.DrawEllipse(MakeBrush("#d2e8e7"), glassPen, new Point(-1.5, -58.4), 13.1, 2.9);
+
+                dc.DrawGeometry(null, strawPen, Shape(delegate(StreamGeometryContext ctx)
+                {
+                    ctx.BeginFigure(new Point(2.8, -56.6), false, false);
+                    ctx.LineTo(new Point(9.2, -66.6), true, true);
+                    ctx.LineTo(new Point(StrawTipX, -StrawTipY), true, true);
+                }));
+                dc.DrawEllipse(MakeBrush("#b3909c"), null, new Point(StrawTipX, -StrawTipY), 1.8, 1.8);
+            }
+            group.Freeze();
+            _drinkArt[level] = group;
+            return group;
+        }
+
+        private static void DrawDrink(DrawingContext dc, DrinkScene s)
+        {
+            dc.PushTransform(Place(s.X, s.Y, s.Side * DrinkScale, DrinkScale * s.Sy));
+            dc.DrawDrawing(GetDrinkArt((int)Math.Ceiling(s.Level * DrinkLevels)));
+            dc.Pop();
+        }
+
+        private void DrawRamp(DrawingContext dc, DrinkScene s)
+        {
+            if (_rampShape == null || Math.Abs(_rampShapeH - s.RampH) > 0.05)
+            {
+                double h = s.RampH;
+                _rampShapeH = h;
+                _rampShape = Shape(delegate(StreamGeometryContext ctx)
+                {
+                    ctx.BeginFigure(new Point(0, -1), true, true);
+                    ctx.LineTo(new Point(0, -h), true, true);
+                    ctx.LineTo(new Point(RampFlat, -h), true, true);
+                    ctx.LineTo(new Point(RampLen, -1), true, true);
+                });
+            }
+            dc.PushTransform(Place(s.RampX, s.GroundY, s.Side * DrinkScale, DrinkScale));
+            dc.DrawGeometry(Brushes.White, RampPen, _rampShape);
             dc.Pop();
         }
 
@@ -5762,15 +6317,13 @@ namespace CaterpillarOverlay
 
         private void DrawSub(DrawingContext dc, FoodItem f)
         {
-            dc.PushTransform(new TranslateTransform(f.X, f.Y));
-            dc.PushTransform(new ScaleTransform(1.12, 1.12 * f.Sy));
+            dc.PushTransform(Place(f.X, f.Y, 1.12, 1.12 * f.Sy));
 
             bool clipped = f.Bites > 0 || f.BitesL > 0;
             if (clipped) dc.PushClip(GetSubClip(f.BitesL, f.Bites));
             dc.DrawDrawing(GetSubArt());
             if (clipped) dc.Pop();
 
-            dc.Pop();
             dc.Pop();
         }
 
@@ -5785,7 +6338,7 @@ namespace CaterpillarOverlay
                 }
                 else if (p.Kind == 1)
                 {
-                    dc.DrawEllipse(new SolidColorBrush(p.Color), null, new Point(p.X, p.Y), 2.2, 2.2);
+                    dc.DrawEllipse(BrushFor(p.Color), null, new Point(p.X, p.Y), 2.2, 2.2);
                 }
                 else if (p.Kind == 2)
                 {
@@ -5825,7 +6378,7 @@ namespace CaterpillarOverlay
                             ctx.LineTo(new Point(-inner, -inner), true, false);
                         }
                         star.Freeze();
-                        dc.DrawGeometry(new SolidColorBrush(p.Color), _sparklePen, star);
+                        dc.DrawGeometry(BrushFor(p.Color), _sparklePen, star);
                     }
                     else
                     {
@@ -5838,7 +6391,7 @@ namespace CaterpillarOverlay
                             ctx.LineTo(new Point(-r * 0.65, 0), true, false);
                         }
                         dia.Freeze();
-                        dc.DrawGeometry(new SolidColorBrush(p.Color), _sparklePen, dia);
+                        dc.DrawGeometry(BrushFor(p.Color), _sparklePen, dia);
                     }
 
                     dc.Pop();
