@@ -4341,6 +4341,7 @@ namespace CaterpillarOverlay
         private static readonly double[] RampTopY = { 0.98, 1.0, 0.975, 0.995, 1.01, 0.77, 0.60, 0.37, 0.07, 0 };
         private const double SipMouthX = 32.8, SipMouthY = 22;   // mouth position on a sipping caterpillar
         private const int MaxDrinksWaiting = 5;
+        private const double DrinkNapChance = 0.002;   // per frame at 60 a second, once a sleepy one is due a nap
         private const double ScreenPad = 42;           // half a caterpillar: keeps all of it on the screen
 
         private void OrderDrink()
@@ -4438,6 +4439,17 @@ namespace CaterpillarOverlay
             }
             s.Y = s.GroundY;
 
+            // anyone asleep where the ramp is gets woken up
+            for (int i = 0; i < _monsterList.Count; i++)
+            {
+                Monster o = _monsterList[i];
+                if (o.State != "sleep" || !TouchesRamp(o)) continue;
+                o.State = "walk";
+                o.Mood = "happy";
+                o.Timer = 40;
+                o.SleepCd = 240;
+            }
+
             if (s.Drinker == null)
             {
                 s.Engaged = false;
@@ -4494,6 +4506,14 @@ namespace CaterpillarOverlay
             return true;
         }
 
+        private bool TouchesRamp(Monster m)
+        {
+            if (_drink == null || !_drink.RampOut || m.Y < _drink.GroundY - 60) return false;
+            double q = (m.X - _drink.RampX) * _drink.Side;       // distance outwards from the upright face
+            double body = 40 * 1.08 * m.SizeScale;
+            return q > -body && q < RampLen * DrinkScale + body;
+        }
+
         private static double FleeRadius(Monster m) { return m.Has(TraitFlags.CursorBuddy) ? 110.0 : 140.0; }
 
         private double CursorDistance(Monster m)
@@ -4515,7 +4535,8 @@ namespace CaterpillarOverlay
                 return true;
             }
 
-            if (m.Has(TraitFlags.Sleepy) && m.SleepCd <= 0 && _rng.NextDouble() < 0.006 * d)
+            // no likelier than on any other walk, and never on or against the ramp
+            if (m.Has(TraitFlags.Sleepy) && m.SleepCd <= 0 && !TouchesRamp(m) && _rng.NextDouble() < DrinkNapChance * d)
             {
                 s.Napping = true;
                 StartNap(m);
@@ -5592,6 +5613,11 @@ namespace CaterpillarOverlay
 
         private void StartNap(Monster m)
         {
+            if (TouchesRamp(m))
+            {
+                m.Timer = 40;      // not here; try again further along
+                return;
+            }
             m.State = "sleep";
             m.Mood = "sleep";
             m.LookDown = false;
