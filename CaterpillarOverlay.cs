@@ -2139,8 +2139,9 @@ namespace CaterpillarOverlay
 
         private readonly Pen[] _layers = new Pen[Layers];   // widest first, each adding a little more light
 
-        public GlowArt(Color c)
+        public GlowArt(Color body)
         {
+            Color c = LightFrom(body);
             double before = 0;
             for (int i = 0; i < Layers; i++)
             {
@@ -2168,15 +2169,41 @@ namespace CaterpillarOverlay
             dc.Pop();
         }
 
-        // The same hue at full strength. Greys have no hue to boost, so they become an icy white-blue.
+        // The colour of a caterpillar that glows: as bright as it gets. Strong colours go fully neon, while
+        // light ones (pastels and white) stay light.
         public static Color Neon(Color c)
+        {
+            double sat = Saturation(c);
+            if (sat > 0.45) sat = Math.Min(1, 0.45 + (sat - 0.45) * 2.75);   // fully neon from 0.65 up
+            return Lit(c, sat);
+        }
+
+        // The light is a stronger tint than the body, so that it shows around light caterpillars too
+        private static Color LightFrom(Color body)
+        {
+            double sat = Saturation(body);
+            if (sat < 0.05) return Color.FromRgb(190, 230, 255);     // white: a cool white light
+            return Lit(body, Math.Min(1, sat + Math.Min(0.35, 1.5 * sat)));
+        }
+
+        private static double Saturation(Color c)
         {
             double max = Math.Max(c.R, Math.Max(c.G, c.B));
             double min = Math.Min(c.R, Math.Min(c.G, c.B));
-            if (max - min < 12) return Color.FromRgb(150, 240, 255);
+            return max > 0 ? (max - min) / max : 0;
+        }
 
+        // The same hue at full brightness, with the given saturation
+        private static Color Lit(Color c, double sat)
+        {
+            double max = Math.Max(c.R, Math.Max(c.G, c.B));
+            double min = Math.Min(c.R, Math.Min(c.G, c.B));
             double range = max - min;
-            double r = 255 * (c.R - min) / range, g = 255 * (c.G - min) / range, b = 255 * (c.B - min) / range;
+            if (range < 1) return Colors.White;
+
+            double r = 255 * (1 - sat * (max - c.R) / range);
+            double g = 255 * (1 - sat * (max - c.G) / range);
+            double b = 255 * (1 - sat * (max - c.B) / range);
 
             // pure blue and violet look dark on a screen, so lift them towards white until they look lit
             double lum = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -2356,7 +2383,7 @@ namespace CaterpillarOverlay
             new TraitOption(TraitFlags.Bouncy,      "Bouncy",       "Does extra little hops when landing"),
             new TraitOption(TraitFlags.Crybaby,     "Dramatic",     "Cries easily from small drops with extra tears"),
             new TraitOption(TraitFlags.Sparkly,     "Sparkly",      "Shimmers with glowing star sparkles"),
-            new TraitOption(TraitFlags.Glow,        "Glow",         "Turns its colour neon and shines light all around")
+            new TraitOption(TraitFlags.Glow,        "Glow",         "Brightens its colour and shines light all around. Strong colours turn neon, light ones stay light")
         };
 
         public CustomCaterpillarDialog(int customNumber)
