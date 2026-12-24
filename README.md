@@ -105,9 +105,9 @@ Everything is in one C# file, `CaterpillarOverlay.cs`, using WPF for the overlay
 
 `PlatformScanner` uses two background threads. A fast one tracks window positions, so caterpillars stay on a window while you drag it. A slower one uses UI Automation and child windows to find controls inside the frontmost windows, plus the taskbar and desktop icons. If it finds fewer than four surfaces, it adds three invisible ledges so there is still somewhere to walk.
 
-On each rendered frame, `MainWindow` takes the latest surfaces, updates the food, caterpillars and particles, and redraws. Each caterpillar is always in one of nine states: `walk`, `idle`, `jump`, `eat`, `drink`, `sleep`, `cry`, `drag` or `float`. Its traits adjust how it behaves in them.
+On each rendered frame, `MainWindow` takes the latest surfaces, updates the food, caterpillars and particles, and redraws. Everything that moves has a small layer of its own, so Windows only repaints the parts of the screen that changed. Each caterpillar is always in one of nine states: `walk`, `idle`, `jump`, `eat`, `drink`, `sleep`, `cry`, `drag` or `float`. Its traits adjust how it behaves in them.
 
-The app reads window positions and control outlines only to find surfaces, and samples screen pixels only while you are using **Pick from screen**. It has no networking code and writes no files.
+The app reads window positions and control outlines only to find surfaces, and looks at the pixels on your screen to check which of those edges can really be seen, and while you are using **Pick from screen**. The pixels are never kept or sent anywhere. It has no networking code and writes no files.
 
 ## License
 

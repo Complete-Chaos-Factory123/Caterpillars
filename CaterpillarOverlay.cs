@@ -14,6 +14,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Drawing = System.Drawing;
 using Drawing2D = System.Drawing.Drawing2D;
 using Forms = System.Windows.Forms;
@@ -183,6 +184,8 @@ namespace CaterpillarOverlay
         public Platform Plat;
         public Platform Target;
         public Platform RouteHop;
+        public Platform FollowHop;  // where it is heading to get near the pointer, and how long that holds
+        public double FollowT;
         public double TargetX;
         public bool Trip;
         public bool IsBounceHop;
@@ -435,6 +438,7 @@ namespace CaterpillarOverlay
 
         // scratch data owned by the deep thread
         private readonly Dictionary<IntPtr, Rect> _deepLast = new Dictionary<IntPtr, Rect>();
+        private readonly ScreenPatch _patch = new ScreenPatch();
 
         private static readonly int RectSize = Marshal.SizeOf(typeof(NativeMethods.RECT));
 
@@ -536,6 +540,7 @@ namespace CaterpillarOverlay
         {
             public double Width, Height;
             public int Stamp;
+            public int Calm;         // scans in a row that found nothing new
             public bool TopVisible = true;
             public RelSeg[] Segs;
         }
@@ -966,7 +971,6 @@ namespace CaterpillarOverlay
         {
             List<WinInfo> wins;
             lock (_winLock) { wins = _windows; }
-            if (wins == null || wins.Count == 0) return;
 
             int uiaCount = 0;
             int backgroundScans = 0;
@@ -1050,7 +1054,7 @@ namespace CaterpillarOverlay
             int now = Environment.TickCount;
             bool stale = old == null ||
                          Math.Abs(old.Width - w.Bounds.Width) > 3 || Math.Abs(old.Height - w.Bounds.Height) > 3 ||
-                         unchecked(now - old.Stamp) > (front ? 250 : 800);
+                         unchecked(now - old.Stamp) > (front ? 250 : 800) * (1 + 0.2 * Math.Min(old.Calm, 10));
             if (!stale) return false;
 
             InnerCache fresh = ScanWindowInner(wins, index, old, wantUia, front || w.IsFullScreen);
@@ -1059,6 +1063,7 @@ namespace CaterpillarOverlay
                 if (old != null && SameSegs(old, fresh))
                 {
                     old.Stamp = fresh.Stamp;      // nothing changed, so there is nothing to rebuild
+                    old.Calm++;                   // and the next look can wait a little longer
                 }
                 else
                 {
@@ -1095,7 +1100,7 @@ namespace CaterpillarOverlay
             if (!w.IsTaskbar && _running) CollectChildWindows(w, b0, found);
 
             Rect[] own = _ownArt;
-            ScreenPatch shot = ScreenPatch.Capture(b0, _scaleX, _scaleY, _originX, _originY, _screenW, _screenH);
+            ScreenPatch shot = _patch.Capture(b0, _scaleX, _scaleY, _originX, _originY, _screenW, _screenH) ? _patch : null;
 
             // If the window moved while it was being scanned, the positions are not trustworthy
             Rect b1;
@@ -1414,39 +1419,49 @@ namespace CaterpillarOverlay
     // Goes in and out in overlay coordinates; works in screen pixels inside.
     internal sealed class ScreenPatch
     {
-        private int[] _px;
+        // Kept from one capture to the next, because a screenful of pixels is a lot of memory to keep asking for
+        private int[] _px = new int[0];
+        private Drawing.Bitmap _bmp;
         private int _x, _y, _w, _h;
         private double _sx, _sy, _ox, _oy;
 
-        public static ScreenPatch Capture(Rect area, double sx, double sy, double ox, double oy, double screenW, double screenH)
+        // Returns false if there is no picture (locked screen, for example): the caller does without
+        public bool Capture(Rect area, double sx, double sy, double ox, double oy, double screenW, double screenH)
         {
             area.Inflate(5, 5);
             area.Intersect(new Rect(0, 0, screenW, screenH));
-            if (area.IsEmpty) return null;
-            ScreenPatch p = new ScreenPatch { _sx = sx, _sy = sy, _ox = ox, _oy = oy };
-            p._x = (int)Math.Floor((area.Left + ox) * sx);
-            p._y = (int)Math.Floor((area.Top + oy) * sy);
-            p._w = (int)Math.Floor(area.Width * sx);
-            p._h = (int)Math.Floor(area.Height * sy);
-            if (p._w < 8 || p._h < 8) return null;
+            if (area.IsEmpty) return false;
+            _sx = sx; _sy = sy; _ox = ox; _oy = oy;
+            _x = (int)Math.Floor((area.Left + ox) * sx);
+            _y = (int)Math.Floor((area.Top + oy) * sy);
+            _w = (int)Math.Floor(area.Width * sx);
+            _h = (int)Math.Floor(area.Height * sy);
+            if (_w < 8 || _h < 8) return false;
             try
             {
-                using (Drawing.Bitmap bmp = new Drawing.Bitmap(p._w, p._h, Drawing.Imaging.PixelFormat.Format32bppRgb))
+                if (_bmp == null || _bmp.Width < _w || _bmp.Height < _h)
                 {
-                    using (Drawing.Graphics g = Drawing.Graphics.FromImage(bmp))
-                        g.CopyFromScreen(p._x, p._y, 0, 0, bmp.Size);
-                    Drawing.Imaging.BitmapData data = bmp.LockBits(new Drawing.Rectangle(0, 0, p._w, p._h),
-                        Drawing.Imaging.ImageLockMode.ReadOnly, Drawing.Imaging.PixelFormat.Format32bppRgb);
-                    try
-                    {
-                        p._px = new int[p._w * p._h];
-                        Marshal.Copy(data.Scan0, p._px, 0, p._px.Length);
-                    }
-                    finally { bmp.UnlockBits(data); }
+                    int bw = Math.Max(_w, _bmp != null ? _bmp.Width : 0);
+                    int bh = Math.Max(_h, _bmp != null ? _bmp.Height : 0);
+                    if (_bmp != null) _bmp.Dispose();
+                    _bmp = null;
+                    _bmp = new Drawing.Bitmap(bw, bh, Drawing.Imaging.PixelFormat.Format32bppRgb);
                 }
-                return p;
+                if (_px.Length < _w * _h) _px = new int[_bmp.Width * _bmp.Height];
+
+                using (Drawing.Graphics g = Drawing.Graphics.FromImage(_bmp))
+                    g.CopyFromScreen(_x, _y, 0, 0, new Drawing.Size(_w, _h));
+                Drawing.Imaging.BitmapData data = _bmp.LockBits(new Drawing.Rectangle(0, 0, _w, _h),
+                    Drawing.Imaging.ImageLockMode.ReadOnly, Drawing.Imaging.PixelFormat.Format32bppRgb);
+                try
+                {
+                    for (int row = 0; row < _h; row++)
+                        Marshal.Copy(new IntPtr(data.Scan0.ToInt64() + (long)row * data.Stride), _px, row * _w, _w);
+                }
+                finally { _bmp.UnlockBits(data); }
+                return true;
             }
-            catch { return null; }      // no picture (locked screen, for example): the caller does without
+            catch { return false; }
         }
 
         private int PxX(double x) { return (int)Math.Round((x + _ox) * _sx) - _x; }
@@ -1621,21 +1636,70 @@ namespace CaterpillarOverlay
         }
     }
 
+    // One picture on the overlay. Windows only has to repaint the parts of the screen where a layer changed.
+    public class ArtLayer : DrawingVisual
+    {
+        public object Subject;       // what is drawn on it, null when it is empty
+        public double[] Look;        // the values it was drawn with, null if it has to be redrawn every frame
+
+        protected override HitTestResult HitTestCore(PointHitTestParameters hitTestParameters) { return null; }
+        protected override GeometryHitTestResult HitTestCore(GeometryHitTestParameters hitTestParameters) { return null; }
+    }
+
+    // Everything that moves is drawn here, each thing on a layer of its own. With a single drawing for
+    // all of them, every frame would repaint the whole area between the caterpillars furthest apart.
     public class OverlayCanvas : FrameworkElement
     {
-        public Action<DrawingContext> RenderCallback;
+        private readonly VisualCollection _layers;
+        private int _used;
+
+        public OverlayCanvas() { _layers = new VisualCollection(this); }
+
+        protected override int VisualChildrenCount { get { return _layers.Count; } }
+        protected override Visual GetVisualChild(int index) { return _layers[index]; }
 
         protected override HitTestResult HitTestCore(PointHitTestParameters hitTestParameters)
         {
             return new PointHitTestResult(this, hitTestParameters.HitPoint);
         }
 
-        protected override void OnRender(DrawingContext drawingContext)
+        public void BeginFrame() { _used = 0; }
+
+        // The next layer up, to be drawn on and closed
+        public DrawingContext NextLayer(object subject)
         {
-            if (RenderCallback != null)
+            return NextLayer(subject, null);
+        }
+
+        // The same for something that often stays still: null if it still looks the way it was last drawn
+        public DrawingContext NextLayer(object subject, params double[] look)
+        {
+            if (_used == _layers.Count) _layers.Add(new ArtLayer());
+            ArtLayer layer = (ArtLayer)_layers[_used++];
+            if (look != null && layer.Subject == subject && SameLook(layer.Look, look)) return null;
+            layer.Subject = subject;
+            layer.Look = look;
+            return layer.RenderOpen();
+        }
+
+        // Wipes the layers this frame had no use for
+        public void EndFrame()
+        {
+            for (int i = _used; i < _layers.Count; i++)
             {
-                RenderCallback(drawingContext);
+                ArtLayer layer = (ArtLayer)_layers[i];
+                if (layer.Subject == null) continue;
+                layer.Subject = null;
+                layer.Look = null;
+                layer.RenderOpen().Close();
             }
+        }
+
+        private static bool SameLook(double[] a, double[] b)
+        {
+            if (a == null || a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+            return true;
         }
     }
 
@@ -1839,6 +1903,12 @@ namespace CaterpillarOverlay
                 ReleaseMouseCapture();
                 e.Handled = true;
             }
+        }
+
+        protected override void OnLostMouseCapture(MouseEventArgs e)
+        {
+            _dragging = false;
+            base.OnLostMouseCapture(e);
         }
 
         private void UpdateFromPoint(Point p)
@@ -2784,7 +2854,7 @@ namespace CaterpillarOverlay
 
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private double _lastMs;
-        private double _lastTopmostMs;
+        private DispatcherTimer _upkeep;
         private double _tickCount;
         private TimeSpan _lastRenderingTime = TimeSpan.MinValue;
 
@@ -2797,7 +2867,7 @@ namespace CaterpillarOverlay
         private double _dragSubOx, _dragSubOy;
         private bool _parachutes;
 
-        private bool _glowClickThrough;
+        private bool _clickThrough;
         private bool _draggingHud;
         private Point _hudDragStart;
         private double _hudStartRight, _hudStartBottom;
@@ -3036,6 +3106,7 @@ namespace CaterpillarOverlay
             _hudPanel.Visibility = _menuVisible ? Visibility.Visible : Visibility.Collapsed;
             if (_menuVisible)
             {
+                KeepMenuInView();
                 EnsureTopmost();
             }
         }
@@ -3053,8 +3124,10 @@ namespace CaterpillarOverlay
                 vw = SystemParameters.PrimaryScreenWidth;
                 vh = SystemParameters.PrimaryScreenHeight;
             }
+            bool first = _screenW <= 0;
             if (Math.Abs(vx - _originX) > 1 || Math.Abs(vy - _originY) > 1 || Math.Abs(vw - _screenW) > 1 || Math.Abs(vh - _screenH) > 1)
             {
+                double dx = _originX - vx, dy = _originY - vy, wider = vw - _screenW;
                 _originX = vx;
                 _originY = vy;
                 _screenW = vw;
@@ -3064,7 +3137,61 @@ namespace CaterpillarOverlay
                 Width = _screenW;
                 Height = _screenH;
                 _scanner.UpdateScreenBounds(_originX, _originY, _screenW, _screenH);
+                if (!first)
+                {
+                    KeepPlaces(dx, dy, wider);
+                    if (_menuVisible) KeepMenuInView();
+                }
             }
+        }
+
+        // A screen was added, removed or resized. Everything stays where it was on the desktop, or comes back into view.
+        private void KeepPlaces(double dx, double dy, double wider)
+        {
+            for (int i = 0; i < _monsterList.Count; i++)
+            {
+                Monster m = _monsterList[i];
+                if (m.State == "drink") continue;
+                m.X = Clamp(m.X + dx, ScreenPad, _screenW - ScreenPad);
+                m.Y += dy;
+                m.TargetX += dx;
+                m.FallStartY += dy;
+                bool still = m.State != "jump" && m.State != "float" && m.State != "drag";
+                if (m.Y > _screenH - 4 || (still && m.Plat == null)) m.Y = _screenH - 4;
+                if (m.ChuteDown > 0) { m.Chute = 0; m.ChuteDown = 0; }
+            }
+            for (int i = 0; i < _subs.Count; i++)
+            {
+                _subs[i].X = Clamp(_subs[i].X + dx, 100, _screenW - 100);
+                _subs[i].Y += dy;
+            }
+            if (_drink != null)
+            {
+                // it stays as far from its own side of the screen as it was
+                double shift = _drink.Side > 0 ? wider : 0;
+                _drink.X += shift;
+                _drink.RampX += shift;
+                if (_drink.Drinker != null && _drink.Drinker.State == "drink") _drink.Drinker.X += shift;
+            }
+            _particles.Clear();
+        }
+
+        // The corner of the desktop is on no screen at all when two screens differ in size. A menu that ended up
+        // there, or outside the desktop, moves to the usual corner of the main screen.
+        private void KeepMenuInView()
+        {
+            _hudPanel.UpdateLayout();
+            double midX = _screenW - _hudRight - 0.5 * _hudPanel.ActualWidth;
+            double midY = _screenH - _hudBottom - 0.5 * _hudPanel.ActualHeight;
+            Drawing.Point mid = new Drawing.Point((int)((midX + _originX) * _scaleX), (int)((midY + _originY) * _scaleY));
+            foreach (Forms.Screen screen in Forms.Screen.AllScreens)
+            {
+                if (screen.Bounds.Contains(mid)) return;
+            }
+            Drawing.Rectangle main = Forms.Screen.PrimaryScreen.Bounds;
+            _hudRight = Math.Max(4, _screenW - (main.Right / _scaleX - _originX) + 14);
+            _hudBottom = Math.Max(4, _screenH - (main.Bottom / _scaleY - _originY) + 58);
+            _hudPanel.Margin = new Thickness(0, 0, _hudRight, _hudBottom);
         }
 
         private void EnsureTopmost()
@@ -3105,7 +3232,6 @@ namespace CaterpillarOverlay
             root.Background = null;
 
             _canvas = new OverlayCanvas();
-            _canvas.RenderCallback = RenderFrame;
             _canvas.MouseLeftButtonDown += OnCanvasMouseDown;
             _canvas.MouseMove += OnCanvasMouseMove;
             _canvas.MouseLeftButtonUp += OnCanvasMouseUp;
@@ -3145,6 +3271,7 @@ namespace CaterpillarOverlay
             grip.MouseLeftButtonDown += OnHudDragDown;
             grip.MouseMove += OnHudDragMove;
             grip.MouseLeftButtonUp += OnHudDragUp;
+            grip.LostMouseCapture += OnHudLostCapture;
             topRow.Children.Add(grip);
 
             _toggleBtn = MakePillButton("ON", "#bdf2b5", "#6eb366", "#234a1f");
@@ -3481,6 +3608,9 @@ namespace CaterpillarOverlay
             _hudPanel.Margin = new Thickness(0, 0, _hudRight, _hudBottom);
         }
 
+        // Something else took the mouse in the middle of a drag, such as a password prompt
+        private void OnHudLostCapture(object sender, MouseEventArgs e) { _draggingHud = false; }
+
         private void OnHudDragUp(object sender, MouseButtonEventArgs e)
         {
             if (!_draggingHud) return;
@@ -3526,13 +3656,18 @@ namespace CaterpillarOverlay
             UpdateTraitSummary();
 
             _lastMs = _clock.Elapsed.TotalMilliseconds;
-            _lastTopmostMs = _lastMs;
-            CompositionTarget.Rendering += OnCompositionRendering;
+            if (_enabled) CompositionTarget.Rendering += OnCompositionRendering;
+            _upkeep = new DispatcherTimer(TimeSpan.FromMilliseconds(450), DispatcherPriority.Normal, delegate
+            {
+                SyncScreenBounds();
+                EnsureTopmost();
+            }, Dispatcher);
         }
 
         private void OnClosed(object sender, EventArgs e)
         {
             CompositionTarget.Rendering -= OnCompositionRendering;
+            if (_upkeep != null) _upkeep.Stop();
             _scanner.Stop();
             if (_trayIcon != null)
             {
@@ -3599,14 +3734,10 @@ namespace CaterpillarOverlay
         {
             _enabled = on;
             _scanner.SetEnabled(on);
-            UpdateGlowClickThrough();
+            UpdateClickThrough();
             if (!on)
             {
-                if (_dragMonster != null)
-                {
-                    _dragMonster = null;
-                    _canvas.ReleaseMouseCapture();
-                }
+                ReleaseDraggedMonster();
                 ReleaseDraggedSub();
                 _toggleBtn.Content = "OFF";
                 _toggleBtn.Background = MakeBrush("#f0dce8");
@@ -3615,7 +3746,8 @@ namespace CaterpillarOverlay
                 _hudExtras.Visibility = Visibility.Collapsed;
                 if (_trayIcon != null) _trayIcon.Text = "Caterpillars (OFF) — Click for menu";
                 if (_trayToggleItem != null) _trayToggleItem.Text = "Turn ON";
-                _canvas.InvalidateVisual();
+                CompositionTarget.Rendering -= OnCompositionRendering;
+                RenderFrame();
             }
             else
             {
@@ -3627,6 +3759,8 @@ namespace CaterpillarOverlay
                 if (_trayIcon != null) _trayIcon.Text = "Caterpillars (ON) — Click for menu";
                 if (_trayToggleItem != null) _trayToggleItem.Text = "Turn OFF";
                 _lastMs = _clock.Elapsed.TotalMilliseconds;
+                CompositionTarget.Rendering -= OnCompositionRendering;
+                CompositionTarget.Rendering += OnCompositionRendering;
                 EnsureTopmost();
             }
         }
@@ -3650,11 +3784,7 @@ namespace CaterpillarOverlay
             Monster existing;
             if (_activeByKey.TryGetValue(key, out existing))
             {
-                if (_dragMonster == existing)
-                {
-                    _dragMonster = null;
-                    _canvas.ReleaseMouseCapture();
-                }
+                if (_dragMonster == existing) ReleaseDraggedMonster();
                 ReleaseFromFood(existing);
                 if (_drink != null && _drink.Drinker == existing) _drink.Drinker = null;   // another one takes over
                 _activeByKey.Remove(key);
@@ -3881,10 +4011,15 @@ namespace CaterpillarOverlay
             Mouse.OverrideCursor = null;
             if (_canvas.IsMouseCaptured) _canvas.ReleaseMouseCapture();
 
-            // let go: it drops onto the nearest surface underneath, or the floor
+            DropSub(sub, 0.5);
+        }
+
+        // Lets it fall onto the nearest surface underneath, or the floor
+        private void DropSub(FoodItem sub, double speed)
+        {
             Platform below = FindPlatformBelow(sub.X, sub.Y);
             sub.Falling = true;
-            sub.Vy = 0.5;
+            sub.Vy = speed;
             if (below != null)
             {
                 sub.Plat = below;
@@ -4127,16 +4262,7 @@ namespace CaterpillarOverlay
             }
 
             double now = _clock.Elapsed.TotalMilliseconds;
-            if (now - _lastTopmostMs > 450 && _overlayHwnd != IntPtr.Zero)
-            {
-                _lastTopmostMs = now;
-                SyncScreenBounds();
-                EnsureTopmost();
-            }
-
-            if (!_enabled) return;
-
-            double d = Clamp((now - _lastMs) / 16.667, 0.2, 2.0);
+            double d = Clamp((now - _lastMs) / 16.667, 0.02, 2.0);
             _lastMs = now;
             _tickCount += d;
 
@@ -4170,9 +4296,9 @@ namespace CaterpillarOverlay
             }
 
             UpdateParticles(d);
-            UpdateGlowClickThrough();
             ReportOwnArt();
-            _canvas.InvalidateVisual();
+            UpdateClickThrough();
+            RenderFrame();
         }
 
         private static Rect GlowBounds(Monster m)
@@ -4186,21 +4312,17 @@ namespace CaterpillarOverlay
             return new Rect(cx - rx, cy - ry, 2 * rx, 2 * ry);
         }
 
-        // The glow covers a lot more screen than a caterpillar does, and Windows would give the overlay any
-        // click that lands on it. While the pointer is on glow alone, the whole overlay lets clicks through.
-        private void UpdateGlowClickThrough()
+        // Windows gives the overlay any click that lands on something it has drawn. While the pointer is on art that
+        // does not respond to the mouse (glow, the drink, an apple), the whole overlay lets clicks through.
+        private void UpdateClickThrough()
         {
             bool through = false;
             if (_enabled && _mouseActive && !WantsMouse(_mouseX, _mouseY))
             {
-                for (int i = 0; i < _monsterList.Count && !through; i++)
-                {
-                    Monster m = _monsterList[i];
-                    through = m.Glow != null && GlowBounds(m).Contains(_mouseX, _mouseY);
-                }
+                for (int i = 0; i < _ownArt.Count && !through; i++) through = _ownArt[i].Contains(_mouseX, _mouseY);
             }
-            if (through == _glowClickThrough || _overlayHwnd == IntPtr.Zero) return;
-            _glowClickThrough = through;
+            if (through == _clickThrough || _overlayHwnd == IntPtr.Zero) return;
+            _clickThrough = through;
             int ex = NativeMethods.GetWindowLong(_overlayHwnd, NativeMethods.GWL_EXSTYLE);
             ex = through ? ex | NativeMethods.WS_EX_TRANSPARENT : ex & ~NativeMethods.WS_EX_TRANSPARENT;
             NativeMethods.SetWindowLong(_overlayHwnd, NativeMethods.GWL_EXSTYLE, ex);
@@ -4349,7 +4471,7 @@ namespace CaterpillarOverlay
                         }
                         else
                         {
-                            sub.Plat = null;
+                            DropSub(sub, sub.Vy);
                         }
                     }
 
@@ -4380,10 +4502,8 @@ namespace CaterpillarOverlay
                     }
                     else
                     {
-                        sub.Plat = null;
-                        sub.Falling = true;
-                        sub.Vy = 1.0;
                         ReleaseEaters(sub, 35);
+                        DropSub(sub, 1.0);
                     }
                 }
                 else
@@ -4683,6 +4803,10 @@ namespace CaterpillarOverlay
             if (s.Drinker == null)
             {
                 s.Engaged = false;
+                s.Napping = false;
+                s.BreakT = 0;
+                s.Breaks = 0;
+                s.Tripped = false;
                 s.Drinker = FindDrinker(s);
                 if (s.Drinker == null) return;     // nobody about: the drink waits
             }
@@ -5525,7 +5649,15 @@ namespace CaterpillarOverlay
                     }
                     else if (m.FetchCd <= 0)
                     {
-                        Platform hop = ComputeNextHopToPoint(m, _mouseX, _mouseY + 12, cursorPlat);
+                        // working out the way there takes a while, so it is not done again for every step
+                        m.FollowT -= d;
+                        Platform hop = m.FollowT > 0 ? RefreshPlatform(m.FollowHop) : null;
+                        if (hop == null || SamePlatform(hop, plat))
+                        {
+                            hop = ComputeNextHopToPoint(m, _mouseX, _mouseY + 12, cursorPlat);
+                            m.FollowT = 12;
+                        }
+                        m.FollowHop = hop;
                         if (hop != null && !SamePlatform(hop, plat))
                         {
                             if (plat != null)
@@ -6366,7 +6498,7 @@ namespace CaterpillarOverlay
         private Platform FindPlatformNearPoint(double px, double py)
         {
             Platform best = null;
-            double bestDist = 180;
+            double bestDist = 1e9;
             for (int i = 0; i < _platforms.Count; i++)
             {
                 Platform p = _platforms[i];
@@ -6783,27 +6915,34 @@ namespace CaterpillarOverlay
 
         // ==================== VECTOR RENDERING ====================
 
-        private void RenderFrame(DrawingContext dc)
+        private void RenderFrame()
         {
-            if (!_enabled) return;
+            _canvas.BeginFrame();
+            if (_enabled) DrawEverything();
+            _canvas.EndFrame();
+        }
 
-            if (_apple != null) DrawApple(dc, _apple);
-            for (int i = 0; i < _subs.Count; i++)
-            {
-                DrawSub(dc, _subs[i]);
-            }
+        private void DrawEverything()
+        {
+            if (_apple != null) DrawApple(_apple);
+            for (int i = 0; i < _subs.Count; i++) DrawSub(_subs[i]);
 
             if (_drink != null)
             {
-                DrawAroundGlass(dc, _drink);
-                DrawDrink(dc, _drink);                     // in front, so the straw reaches the mouth
+                DrawDrinkScene(_drink);
             }
             else
             {
-                for (int i = 0; i < _monsterList.Count; i++) DrawMonster(dc, _monsterList[i]);
+                for (int i = 0; i < _monsterList.Count; i++)
+                {
+                    using (DrawingContext dc = _canvas.NextLayer(_monsterList[i])) DrawMonster(dc, _monsterList[i]);
+                }
             }
 
-            DrawParticles(dc);
+            for (int i = 0; i < _particles.Count; i++)
+            {
+                using (DrawingContext dc = _canvas.NextLayer(_particles[i])) DrawParticle(dc, _particles[i]);
+            }
         }
 
         // Builds a frozen shape. Shapes that never change are kept in static fields and reused every frame.
@@ -7370,12 +7509,16 @@ namespace CaterpillarOverlay
             return group;
         }
 
-        private void DrawApple(DrawingContext dc, FoodItem f)
+        private void DrawApple(FoodItem f)
         {
             double sc = f.Sc * (f.Bites == 2 ? 0.74 : 0.92);
-            dc.PushTransform(Place(f.X, f.Y, f.Flip * sc, sc));
-            dc.DrawDrawing(GetAppleArt(f.Bites != 0));
-            dc.Pop();
+            using (DrawingContext dc = _canvas.NextLayer(f, f.X, f.Y, f.Flip, sc, f.Bites))
+            {
+                if (dc == null) return;
+                dc.PushTransform(Place(f.X, f.Y, f.Flip * sc, sc));
+                dc.DrawDrawing(GetAppleArt(f.Bites != 0));
+                dc.Pop();
+            }
         }
 
         // ---------------------------------------------------------------- drink and ramp art
@@ -7479,9 +7622,9 @@ namespace CaterpillarOverlay
             return Math.Abs(m.X - s.X) < reach + 15 && m.Y > s.Y - 64 * DrinkScale - reach && m.Y < s.Y + 2 * reach;
         }
 
-        // Draws the ramp and the caterpillars. Whatever is behind the glass is drawn once around it, and again,
-        // bent, inside it.
-        private void DrawAroundGlass(DrawingContext dc, DrinkScene s)
+        // Draws the ramp, the caterpillars and the glass. Whatever is behind the glass is drawn once around it, and
+        // again, bent, inside it.
+        private void DrawDrinkScene(DrinkScene s)
         {
             double y0 = s.Y - 58 * DrinkScale * s.Sy;
             double y1 = s.Y - 6 * DrinkScale * s.Sy;
@@ -7497,29 +7640,53 @@ namespace CaterpillarOverlay
                 if (s.RampOut)
                 {
                     DrawRamp(seen, s);
-                    dc.PushClip(outside);
-                    DrawRamp(dc, s);
-                    dc.Pop();
+                    using (DrawingContext dc = _canvas.NextLayer(RampBrush, s.RampX, s.GroundY, s.RampH, s.Side, s.X, s.Y, s.Sy))
+                    {
+                        if (dc != null)
+                        {
+                            dc.PushClip(outside);
+                            DrawRamp(dc, s);
+                            dc.Pop();
+                        }
+                    }
                 }
                 for (int i = 0; i < _monsterList.Count; i++)
                 {
                     Monster m = _monsterList[i];
-                    if (!IsBehindGlass(m, s)) { DrawMonster(dc, m); continue; }
+                    using (DrawingContext dc = _canvas.NextLayer(m))
+                    {
+                        if (!IsBehindGlass(m, s)) { DrawMonster(dc, m); continue; }
 
-                    DrawingGroup art = new DrawingGroup();
-                    using (DrawingContext inner = art.Open()) DrawMonster(inner, m);
-                    seen.DrawDrawing(art);
-                    dc.PushClip(outside);
-                    dc.DrawDrawing(art);
-                    dc.Pop();
+                        DrawingGroup art = new DrawingGroup();
+                        using (DrawingContext inner = art.Open()) DrawMonster(inner, m);
+                        art.Freeze();
+                        seen.DrawDrawing(art);
+                        dc.PushClip(outside);
+                        dc.DrawDrawing(art);
+                        dc.Pop();
+                    }
                 }
             }
-            if (behind.Bounds.IsEmpty || !behind.Bounds.IntersectsWith(glass.Bounds)) return;
+            behind.Freeze();
 
-            int level = LiquidLevel(s);
-            double surface = level > 0 ? LiquidTop(level) : 6;
-            DrawBent(dc, behind, s, 58, surface, EmptyBend);
-            if (level > 0) DrawBent(dc, behind, s, surface, 6, JuiceBend);
+            Rect inView = behind.Bounds;
+            if (inView.IsEmpty || !inView.IntersectsWith(glass.Bounds))
+            {
+                using (DrawingContext dc = _canvas.NextLayer(s, s.X, s.Y, s.Sy, s.Side, LiquidLevel(s)))
+                {
+                    if (dc != null) DrawDrink(dc, s);
+                }
+                return;
+            }
+
+            using (DrawingContext dc = _canvas.NextLayer(s))
+            {
+                int level = LiquidLevel(s);
+                double surface = level > 0 ? LiquidTop(level) : 6;
+                DrawBent(dc, behind, inView, s, 58, surface, EmptyBend);
+                if (level > 0) DrawBent(dc, behind, inView, s, surface, 6, JuiceBend);
+                DrawDrink(dc, s);                          // in front, so the straw reaches the mouth
+            }
         }
 
         private const int BendSlices = 24;
@@ -7557,7 +7724,7 @@ namespace CaterpillarOverlay
         }
 
         // Draws what is behind one part of the glass (heights in glass units) in upright slices that lean with its sides
-        private static void DrawBent(DrawingContext dc, DrawingGroup behind, DrinkScene s, double high, double low, double[] from)
+        private static void DrawBent(DrawingContext dc, DrawingGroup behind, Rect inView, DrinkScene s, double high, double low, double[] from)
         {
             double y0 = s.Y - high * DrinkScale * s.Sy;
             double y1 = s.Y - low * DrinkScale * s.Sy;
@@ -7565,6 +7732,7 @@ namespace CaterpillarOverlay
             double w0 = GlassHalfWidth(high) * DrinkScale;
             double w1 = GlassHalfWidth(low) * DrinkScale;
             double lean = (w1 - w0) / (y1 - y0);
+            if (inView.Bottom < y0 || inView.Top > y1) return;
 
             for (int i = 0; i < BendSlices; i++)
             {
@@ -7572,6 +7740,12 @@ namespace CaterpillarOverlay
                 double span = from[i + 1] - from[i];
                 if (Math.Abs(span) < 0.002) span = span < 0 ? -0.002 : 0.002;
                 double stretch = (u1 - u0) / span;
+
+                // most slices show an empty spot, so there is nothing to draw in them
+                double a = Math.Min(from[i], from[i + 1]), b = Math.Max(from[i], from[i + 1]);
+                double spare = 1 + 0.4 / Math.Abs(stretch);
+                if (s.X + Math.Max(b * w0, b * w1) + spare < inView.Left || s.X + Math.Min(a * w0, a * w1) - spare > inView.Right) continue;
+
                 double shift = u0 - stretch * from[i];         // seen = stretch * real + shift, in half widths
                 MatrixTransform warp = new MatrixTransform(stretch, 0, shift * lean, 1,
                     s.X * (1 - stretch) + shift * (w0 - lean * y0), 0);
@@ -7767,89 +7941,90 @@ namespace CaterpillarOverlay
             return g;
         }
 
-        private void DrawSub(DrawingContext dc, FoodItem f)
+        private void DrawSub(FoodItem f)
         {
-            dc.PushTransform(Place(f.X, f.Y, 1.12, 1.12 * f.Sy));
+            using (DrawingContext dc = _canvas.NextLayer(f, f.X, f.Y, f.Sy, f.Bites, f.BitesL))
+            {
+                if (dc == null) return;
+                dc.PushTransform(Place(f.X, f.Y, 1.12, 1.12 * f.Sy));
 
-            bool clipped = f.Bites > 0 || f.BitesL > 0;
-            if (clipped) dc.PushClip(GetSubClip(f.BitesL, f.Bites));
-            dc.DrawDrawing(GetSubArt());
-            if (clipped) dc.Pop();
+                bool clipped = f.Bites > 0 || f.BitesL > 0;
+                if (clipped) dc.PushClip(GetSubClip(f.BitesL, f.Bites));
+                dc.DrawDrawing(GetSubArt());
+                if (clipped) dc.Pop();
 
-            dc.Pop();
+                dc.Pop();
+            }
         }
 
-        private void DrawParticles(DrawingContext dc)
+        private void DrawParticle(DrawingContext dc, Particle p)
         {
-            for (int i = 0; i < _particles.Count; i++)
+            if (p.Kind == 0)
             {
-                Particle p = _particles[i];
-                if (p.Kind == 0)
+                dc.DrawEllipse(_tearBrush, null, new Point(p.X, p.Y), 2.5, 2.5);
+            }
+            else if (p.Kind == 1)
+            {
+                dc.DrawEllipse(BrushFor(p.Color), null, new Point(p.X, p.Y), 2.2, 2.2);
+            }
+            else if (p.Kind == 2)
+            {
+                double prog = 1.0 - p.Life / p.MaxLife;
+                double alpha = prog < 0.2 ? prog / 0.2 : (prog > 0.7 ? (1.0 - prog) / 0.3 : 1.0);
+                double sz = p.Size * (0.7 + 0.5 * prog);
+                dc.PushOpacity(Clamp(alpha, 0, 1));
+                FormattedText ft = new FormattedText("z", CultureInfo.InvariantCulture, FlowDirection.LeftToRight, _zTypeface, sz, _zBrush);
+                dc.DrawText(ft, new Point(p.X - ft.Width * 0.5, p.Y - ft.Height * 0.5));
+                dc.Pop();
+            }
+            else
+            {
+                double prog = 1.0 - p.Life / p.MaxLife;
+                double twinkle = 0.72 + 0.28 * Math.Sin(0.32 * _tickCount + p.Phase);
+                double alpha = (prog < 0.18 ? prog / 0.18 : (1.0 - prog) / 0.82) * twinkle;
+                double r = p.Size * (0.55 + 0.7 * Math.Sin(prog * Math.PI));
+
+                dc.PushOpacity(Clamp(alpha, 0, 1));
+                double cos = Math.Cos(p.Rot), sin = Math.Sin(p.Rot);
+                MatrixTransform place = new MatrixTransform(cos, sin, -sin, cos, p.X, p.Y);
+                place.Freeze();
+                dc.PushTransform(place);
+
+                if (p.SubKind == 0)
                 {
-                    dc.DrawEllipse(_tearBrush, null, new Point(p.X, p.Y), 2.5, 2.5);
-                }
-                else if (p.Kind == 1)
-                {
-                    dc.DrawEllipse(BrushFor(p.Color), null, new Point(p.X, p.Y), 2.2, 2.2);
-                }
-                else if (p.Kind == 2)
-                {
-                    double prog = 1.0 - p.Life / p.MaxLife;
-                    double alpha = prog < 0.2 ? prog / 0.2 : (prog > 0.7 ? (1.0 - prog) / 0.3 : 1.0);
-                    double sz = p.Size * (0.7 + 0.5 * prog);
-                    dc.PushOpacity(Clamp(alpha, 0, 1));
-                    FormattedText ft = new FormattedText("z", CultureInfo.InvariantCulture, FlowDirection.LeftToRight, _zTypeface, sz, _zBrush);
-                    dc.DrawText(ft, new Point(p.X - ft.Width * 0.5, p.Y - ft.Height * 0.5));
-                    dc.Pop();
+                    dc.DrawEllipse(_sparkleHaloBrush, null, new Point(0, 0), r * 1.15, r * 1.15);
+                    double inner = r * 0.26;
+                    StreamGeometry star = new StreamGeometry();
+                    using (StreamGeometryContext ctx = star.Open())
+                    {
+                        ctx.BeginFigure(new Point(0, -r), true, true);
+                        ctx.LineTo(new Point(inner, -inner), true, false);
+                        ctx.LineTo(new Point(r, 0), true, false);
+                        ctx.LineTo(new Point(inner, inner), true, false);
+                        ctx.LineTo(new Point(0, r), true, false);
+                        ctx.LineTo(new Point(-inner, inner), true, false);
+                        ctx.LineTo(new Point(-r, 0), true, false);
+                        ctx.LineTo(new Point(-inner, -inner), true, false);
+                    }
+                    star.Freeze();
+                    dc.DrawGeometry(BrushFor(p.Color), _sparklePen, star);
                 }
                 else
                 {
-                    double prog = 1.0 - p.Life / p.MaxLife;
-                    double twinkle = 0.72 + 0.28 * Math.Sin(0.32 * _tickCount + p.Phase);
-                    double alpha = (prog < 0.18 ? prog / 0.18 : (1.0 - prog) / 0.82) * twinkle;
-                    double r = p.Size * (0.55 + 0.7 * Math.Sin(prog * Math.PI));
-
-                    dc.PushOpacity(Clamp(alpha, 0, 1));
-                    dc.PushTransform(new TranslateTransform(p.X, p.Y));
-                    dc.PushTransform(new RotateTransform(p.Rot * 180.0 / Math.PI));
-
-                    if (p.SubKind == 0)
+                    StreamGeometry dia = new StreamGeometry();
+                    using (StreamGeometryContext ctx = dia.Open())
                     {
-                        dc.DrawEllipse(_sparkleHaloBrush, null, new Point(0, 0), r * 1.15, r * 1.15);
-                        double inner = r * 0.26;
-                        StreamGeometry star = new StreamGeometry();
-                        using (StreamGeometryContext ctx = star.Open())
-                        {
-                            ctx.BeginFigure(new Point(0, -r), true, true);
-                            ctx.LineTo(new Point(inner, -inner), true, false);
-                            ctx.LineTo(new Point(r, 0), true, false);
-                            ctx.LineTo(new Point(inner, inner), true, false);
-                            ctx.LineTo(new Point(0, r), true, false);
-                            ctx.LineTo(new Point(-inner, inner), true, false);
-                            ctx.LineTo(new Point(-r, 0), true, false);
-                            ctx.LineTo(new Point(-inner, -inner), true, false);
-                        }
-                        star.Freeze();
-                        dc.DrawGeometry(BrushFor(p.Color), _sparklePen, star);
+                        ctx.BeginFigure(new Point(0, -r), true, true);
+                        ctx.LineTo(new Point(r * 0.65, 0), true, false);
+                        ctx.LineTo(new Point(0, r), true, false);
+                        ctx.LineTo(new Point(-r * 0.65, 0), true, false);
                     }
-                    else
-                    {
-                        StreamGeometry dia = new StreamGeometry();
-                        using (StreamGeometryContext ctx = dia.Open())
-                        {
-                            ctx.BeginFigure(new Point(0, -r), true, true);
-                            ctx.LineTo(new Point(r * 0.65, 0), true, false);
-                            ctx.LineTo(new Point(0, r), true, false);
-                            ctx.LineTo(new Point(-r * 0.65, 0), true, false);
-                        }
-                        dia.Freeze();
-                        dc.DrawGeometry(BrushFor(p.Color), _sparklePen, dia);
-                    }
-
-                    dc.Pop();
-                    dc.Pop();
-                    dc.Pop();
+                    dia.Freeze();
+                    dc.DrawGeometry(BrushFor(p.Color), _sparklePen, dia);
                 }
+
+                dc.Pop();
+                dc.Pop();
             }
         }
 
