@@ -38,6 +38,7 @@ Three caterpillars (Pink, Yellow and Green) appear at startup, along with a cate
 - **Feed** drops a sandwich. Click it again for more, up to 15 at a time.
 - The coloured circles add or remove the built-in caterpillars. Hover over one to see its personality.
 - **Configure your own caterpillar** opens the designer.
+- **Parachutes**, when ticked, makes caterpillars you drop or throw float down on a parachute instead of tumbling, so they don't cry when they land.
 - Drag the `::` grip to move the menu. The **–** button hides it and the **X** button exits the app.
 
 **Mouse**
@@ -104,7 +105,7 @@ Everything is in one C# file, `CaterpillarOverlay.cs`, using WPF for the overlay
 
 `PlatformScanner` uses two background threads. A fast one tracks window positions, so caterpillars stay on a window while you drag it. A slower one uses UI Automation and child windows to find controls inside the frontmost windows, plus the taskbar and desktop icons. If it finds fewer than four surfaces, it adds three invisible ledges so there is still somewhere to walk.
 
-On each rendered frame, `MainWindow` takes the latest surfaces, updates the food, caterpillars and particles, and redraws. Each caterpillar is always in one of seven states: `walk`, `idle`, `jump`, `eat`, `sleep`, `cry` or `drag`. Its traits adjust how it behaves in them.
+On each rendered frame, `MainWindow` takes the latest surfaces, updates the food, caterpillars and particles, and redraws. Each caterpillar is always in one of nine states: `walk`, `idle`, `jump`, `eat`, `drink`, `sleep`, `cry`, `drag` or `float`. Its traits adjust how it behaves in them.
 
 The app reads window positions and control outlines only to find surfaces, and samples screen pixels only while you are using **Pick from screen**. It has no networking code and writes no files.
 
