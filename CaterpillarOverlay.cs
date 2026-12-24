@@ -6696,7 +6696,7 @@ namespace CaterpillarOverlay
             using (DrawingContext dc = group.Open())
             {
                 dc.DrawEllipse(MakeBrush("#d2e8e7"), glassPen, new Point(0, -2.9), 12.6, 2.6);
-                dc.DrawGeometry(MakeBrush("#60dff6f6"), null, Shape(delegate(StreamGeometryContext ctx)
+                dc.DrawGeometry(MakeBrush("#82dff6f6"), null, Shape(delegate(StreamGeometryContext ctx)
                 {
                     ctx.BeginFigure(new Point(-GlassHalfWidth(58), -58), true, true);
                     ctx.LineTo(new Point(GlassHalfWidth(58), -58), true, false);
