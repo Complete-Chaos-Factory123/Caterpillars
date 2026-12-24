@@ -18,7 +18,7 @@ There are no packages to install, and you don't need Visual Studio.
 Download or clone the repository, then double-click `RunCaterpillars.bat`. The script:
 
 1. Closes any copy of `CaterpillarOverlay.exe` that is already running and deletes the old build.
-2. Compiles `CaterpillarOverlay.cs` into `CaterpillarOverlay.exe` in the same folder. It builds twice: the icon is stored in the code, so the first build writes it to a temporary file for the second one to use.
+2. Compiles `CaterpillarOverlay.cs` into `CaterpillarOverlay.exe` in the same folder. It builds twice: the icon is stored in the code, so the first build writes it to a temporary file for the second one to use. The window says whether the icon was added, and why if it was not.
 3. Starts it. If the build fails, the window stays open with the compiler error.
 
 Once it is built, you can also start `CaterpillarOverlay.exe` directly.
