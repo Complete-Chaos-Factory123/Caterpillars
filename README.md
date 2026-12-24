@@ -79,6 +79,7 @@ In the designer you can set a name, choose a colour, and combine any of the char
 | Bouncy | Does extra little hops when landing |
 | Dramatic | Cries easily from small drops, with extra tears |
 | Sparkly | Shimmers with star sparkles |
+| Glow | Turns its colour neon and shines light all around |
 
 Each custom caterpillar gets a button in the menu. Click the button to remove it. Custom caterpillars and other settings are not saved, so they are gone when you exit.
 
@@ -97,7 +98,7 @@ Everything is in one C# file, `CaterpillarOverlay.cs`, using WPF for the overlay
 | `Platform`, `FoodItem`, `Particle` | Surfaces to walk on, apples and sandwiches, and tears, crumbs, Zzz and sparkles |
 | `NativeMethods` | Windows API calls |
 | `PlatformScanner` | Finds the surfaces on your screen |
-| `ColorWheelControl`, `ScreenColorPicker`, `MiniCaterpillarPreview`, `CustomCaterpillarDialog` | The caterpillar designer |
+| `ColorWheelControl`, `ScreenColorPicker`, `GlowArt`, `MiniCaterpillarPreview`, `CustomCaterpillarDialog` | The caterpillar designer |
 | `MainWindow` | The overlay, menu, tray icon, mouse handling, simulation and drawing |
 | `Program` | Entry point |
 

@@ -38,7 +38,8 @@ namespace CaterpillarOverlay
         Child       = 1 << 11,  // Smaller child caterpillar with quicker steps
         Bouncy      = 1 << 12,  // Extra little bounces on landing
         Crybaby     = 1 << 13,  // Cries easily & sheds extra tears
-        Sparkly     = 1 << 14   // Shimmers with twinkling star sparkles
+        Sparkly     = 1 << 14,  // Shimmers with twinkling star sparkles
+        Glow        = 1 << 15   // Neon colour, with light shining out all around
     }
 
     public class MonsterPreset
@@ -168,6 +169,7 @@ namespace CaterpillarOverlay
         public TraitFlags Traits { get { return Preset.Traits; } }
         public SolidColorBrush BodyBrush;
         public Pen BorderPen;
+        public GlowArt Glow;        // null unless it glows
 
         public LegState[] Legs;
         public List<long> RecentIds = new List<long>();
@@ -219,6 +221,7 @@ namespace CaterpillarOverlay
             BorderPen.StartLineCap = PenLineCap.Round;
             BorderPen.EndLineCap = PenLineCap.Round;
             BorderPen.Freeze();
+            if (Has(TraitFlags.Glow)) Glow = new GlowArt(preset.BodyColor);
 
             Legs = new LegState[11];
             for (int i = 0; i < 11; i++)
@@ -2123,6 +2126,67 @@ namespace CaterpillarOverlay
         }
     }
 
+    // ==================== GLOW ====================
+
+    // The light around a glowing caterpillar: an even halo that follows the outline of the body and fades
+    // out smoothly. Drawn behind the body, in the same coordinates as the body shape.
+    public class GlowArt
+    {
+        public const double CenterY = -21;
+        public const double Reach = 68;      // how far the light gets from the centre
+        private const double Spread = 27;    // how far it gets from the edge of the body
+        private const int Layers = 18;
+
+        private readonly Pen[] _layers = new Pen[Layers];   // widest first, each adding a little more light
+
+        public GlowArt(Color c)
+        {
+            double before = 0;
+            for (int i = 0; i < Layers; i++)
+            {
+                double near = (i + 1.0) / Layers;            // 0 at the outer edge of the light, 1 at the body
+                double strength = 0.75 * near * near;
+                double add = 1 - (1 - strength) / (1 - before);
+                before = strength;
+
+                Color light = Color.FromArgb((byte)Math.Max(1, Math.Round(255 * add)), c.R, c.G, c.B);
+                Pen p = new Pen(new SolidColorBrush(light), 2 * Spread * (Layers - i) / Layers);
+                p.LineJoin = PenLineJoin.Round;
+                p.Freeze();
+                _layers[i] = p;
+            }
+        }
+
+        // time is in 60ths of a second
+        public void Draw(DrawingContext dc, double time, Geometry body)
+        {
+            double pulse = 1 + 0.02 * Math.Sin(0.045 * time);
+            MatrixTransform t = new MatrixTransform(pulse, 0, 0, pulse, 0, CenterY * (1 - pulse));
+            t.Freeze();
+            dc.PushTransform(t);
+            for (int i = 0; i < Layers; i++) dc.DrawGeometry(null, _layers[i], body);
+            dc.Pop();
+        }
+
+        // The same hue at full strength. Greys have no hue to boost, so they become an icy white-blue.
+        public static Color Neon(Color c)
+        {
+            double max = Math.Max(c.R, Math.Max(c.G, c.B));
+            double min = Math.Min(c.R, Math.Min(c.G, c.B));
+            if (max - min < 12) return Color.FromRgb(150, 240, 255);
+
+            double range = max - min;
+            double r = 255 * (c.R - min) / range, g = 255 * (c.G - min) / range, b = 255 * (c.B - min) / range;
+
+            // pure blue and violet look dark on a screen, so lift them towards white until they look lit
+            double lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            double lift = lum < 105 ? (105 - lum) / (255 - lum) : 0;
+            return Color.FromRgb(Lift(r, lift), Lift(g, lift), Lift(b, lift));
+        }
+
+        private static byte Lift(double v, double amount) { return (byte)Math.Round(v + (255 - v) * amount); }
+    }
+
     // ==================== LIVE MINI CATERPILLAR PREVIEW ====================
 
     public class MiniCaterpillarPreview : FrameworkElement
@@ -2146,6 +2210,7 @@ namespace CaterpillarOverlay
 
             double scale = ((PreviewTraits & TraitFlags.Child) != 0) ? 0.80 : 1.12;
 
+            dc.PushClip(new RectangleGeometry(new Rect(1, 1, Width - 2, Height - 2), 11, 11));   // keeps the glow in the box
             dc.PushTransform(new TranslateTransform(Width * 0.52, Height - 14));
             dc.PushTransform(new ScaleTransform(scale, scale));
 
@@ -2168,6 +2233,7 @@ namespace CaterpillarOverlay
                 ctx.BezierTo(new Point(-30, -11), new Point(-36, -18), new Point(-37.5, -25.5), true, false);
                 ctx.BezierTo(new Point(-37.5, -34), new Point(-36, -40), new Point(-32, -40), true, false);
             }
+            if ((PreviewTraits & TraitFlags.Glow) != 0) new GlowArt(BodyColor).Draw(dc, 0, body);
             dc.DrawGeometry(bodyBrush, borderPen, body);
 
             Pen legPen = new Pen(new SolidColorBrush(Color.FromRgb(86, 76, 86)), 2.2);
@@ -2226,6 +2292,7 @@ namespace CaterpillarOverlay
                 DrawPreviewStar(dc, -24, -54, 4.0, bodyBrush, gold);
             }
 
+            dc.Pop();
             dc.Pop();
             dc.Pop();
         }
@@ -2288,7 +2355,8 @@ namespace CaterpillarOverlay
             new TraitOption(TraitFlags.Child,       "Child",        "Smaller child caterpillar with quicker steps"),
             new TraitOption(TraitFlags.Bouncy,      "Bouncy",       "Does extra little hops when landing"),
             new TraitOption(TraitFlags.Crybaby,     "Dramatic",     "Cries easily from small drops with extra tears"),
-            new TraitOption(TraitFlags.Sparkly,     "Sparkly",      "Shimmers with glowing star sparkles")
+            new TraitOption(TraitFlags.Sparkly,     "Sparkly",      "Shimmers with glowing star sparkles"),
+            new TraitOption(TraitFlags.Glow,        "Glow",         "Turns its colour neon and shines light all around")
         };
 
         public CustomCaterpillarDialog(int customNumber)
@@ -2536,15 +2604,21 @@ namespace CaterpillarOverlay
             return flags;
         }
 
+        private Color BodyColorFor(TraitFlags flags)
+        {
+            Color c = _wheel.SelectedColor;
+            return (flags & TraitFlags.Glow) != 0 ? GlowArt.Neon(c) : c;
+        }
+
         private void RefreshPreview()
         {
             if (_wheel == null || _preview == null) return;
-            Color body = _wheel.SelectedColor;
-            Color border = MonsterPreset.ComputeDarkerBorder(body);
             string dummy;
+            TraitFlags flags = CollectSelectedTraits(out dummy);
+            Color body = BodyColorFor(flags);
             _preview.BodyColor = body;
-            _preview.BorderColor = border;
-            _preview.PreviewTraits = CollectSelectedTraits(out dummy);
+            _preview.BorderColor = MonsterPreset.ComputeDarkerBorder(body);
+            _preview.PreviewTraits = flags;
             _preview.InvalidateVisual();
             _hexLabel.Text = string.Format("#{0:X2}{1:X2}{2:X2}", body.R, body.G, body.B);
         }
@@ -2554,10 +2628,10 @@ namespace CaterpillarOverlay
             string name = (_nameBox.Text ?? "").Trim();
             if (name.Length == 0) name = "Buddy " + _customNumber;
 
-            Color body = _wheel.SelectedColor;
-            Color border = MonsterPreset.ComputeDarkerBorder(body);
             string desc;
             TraitFlags flags = CollectSelectedTraits(out desc);
+            Color body = BodyColorFor(flags);
+            Color border = MonsterPreset.ComputeDarkerBorder(body);
 
             ResultPreset = new MonsterPreset("custom_" + _customNumber, flags, name, desc, body, border, false, true);
             DialogResult = true;
@@ -2637,6 +2711,7 @@ namespace CaterpillarOverlay
         private FoodItem _dragSub;
         private double _dragSubOx, _dragSubOy;
 
+        private bool _glowClickThrough;
         private bool _draggingHud;
         private Point _hudDragStart;
         private double _hudStartRight, _hudStartBottom;
@@ -3380,8 +3455,7 @@ namespace CaterpillarOverlay
                 double dipX = px / _scaleX - _originX;
                 double dipY = py / _scaleY - _originY;
 
-                if (_draggingHud || _dragMonster != null || _dragSub != null || IsPointInHud(dipX, dipY) ||
-                    (_enabled && (HitTestMonster(dipX, dipY) != null || HitTestSub(dipX, dipY) != null)))
+                if (WantsMouse(dipX, dipY))
                 {
                     handled = true;
                     return new IntPtr(NativeMethods.HTCLIENT);
@@ -3391,6 +3465,12 @@ namespace CaterpillarOverlay
                 return new IntPtr(NativeMethods.HTTRANSPARENT);
             }
             return IntPtr.Zero;
+        }
+
+        private bool WantsMouse(double dipX, double dipY)
+        {
+            return _draggingHud || _dragMonster != null || _dragSub != null || IsPointInHud(dipX, dipY) ||
+                   (_enabled && (HitTestMonster(dipX, dipY) != null || HitTestSub(dipX, dipY) != null));
         }
 
         private bool IsPointInHud(double dipX, double dipY)
@@ -3417,6 +3497,7 @@ namespace CaterpillarOverlay
         {
             _enabled = on;
             _scanner.SetEnabled(on);
+            UpdateGlowClickThrough();
             if (!on)
             {
                 if (_dragMonster != null)
@@ -3985,8 +4066,40 @@ namespace CaterpillarOverlay
             }
 
             UpdateParticles(d);
+            UpdateGlowClickThrough();
             ReportOwnArt();
             _canvas.InvalidateVisual();
+        }
+
+        private static Rect GlowBounds(Monster m)
+        {
+            double size = 1.08 * m.SizeScale;
+            double a = m.Rot;
+            double cx = m.X - GlowArt.CenterY * size * Math.Sin(a);
+            double cy = m.Y + GlowArt.CenterY * size * Math.Cos(a);
+            double rx = GlowArt.Reach * size + 4 + 2 * Math.Abs(m.Vx);
+            double ry = GlowArt.Reach * size + 4 + 2 * Math.Abs(m.Vy);
+            return new Rect(cx - rx, cy - ry, 2 * rx, 2 * ry);
+        }
+
+        // The glow covers a lot more screen than a caterpillar does, and Windows would give the overlay any
+        // click that lands on it. While the pointer is on glow alone, the whole overlay lets clicks through.
+        private void UpdateGlowClickThrough()
+        {
+            bool through = false;
+            if (_enabled && _mouseActive && !WantsMouse(_mouseX, _mouseY))
+            {
+                for (int i = 0; i < _monsterList.Count && !through; i++)
+                {
+                    Monster m = _monsterList[i];
+                    through = m.Glow != null && GlowBounds(m).Contains(_mouseX, _mouseY);
+                }
+            }
+            if (through == _glowClickThrough || _overlayHwnd == IntPtr.Zero) return;
+            _glowClickThrough = through;
+            int ex = NativeMethods.GetWindowLong(_overlayHwnd, NativeMethods.GWL_EXSTYLE);
+            ex = through ? ex | NativeMethods.WS_EX_TRANSPARENT : ex & ~NativeMethods.WS_EX_TRANSPARENT;
+            NativeMethods.SetWindowLong(_overlayHwnd, NativeMethods.GWL_EXSTYLE, ex);
         }
 
         // Generous boxes around everything the overlay draws; the scanner ignores the screen under them
@@ -3998,6 +4111,7 @@ namespace CaterpillarOverlay
                 Monster m = _monsterList[i];
                 double reach = 64 * m.SizeScale + 2 * Math.Max(Math.Abs(m.Vx), Math.Abs(m.Vy));
                 _ownArt.Add(new Rect(m.X - reach, m.Y - reach - 6, 2 * reach, reach + 6 + (m.State == "jump" || m.State == "drag" ? reach : 10)));
+                if (m.Glow != null) _ownArt.Add(GlowBounds(m));
             }
             for (int i = 0; i < _subs.Count; i++)
             {
@@ -6452,6 +6566,7 @@ namespace CaterpillarOverlay
             placeTransform.Freeze();
             dc.PushTransform(placeTransform);
 
+            if (m.Glow != null) m.Glow.Draw(dc, _tickCount, BodyShape);
             dc.DrawGeometry(m.BodyBrush, m.BorderPen, BodyShape);
 
             // when it leans to push, each leg stretches or folds so that its foot stays on the floor
