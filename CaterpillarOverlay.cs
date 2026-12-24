@@ -4124,7 +4124,7 @@ namespace CaterpillarOverlay
                     }
                     s.MoveSpd = pushSpd;
                     s.RampX += side * pushSpd * d;
-                    m.X = s.RampX + faceX;
+                    m.X = StayInView(s.RampX + faceX, ms);
                     m.Dir = side;
                     tilt = side * 0.08;
                     m.FeetOnFloor = true;
@@ -4144,7 +4144,7 @@ namespace CaterpillarOverlay
                     }
                     s.MoveSpd = pushSpd;
                     s.X += side * pushSpd * d;
-                    m.X = s.X + pushX;
+                    m.X = StayInView(s.X + pushX, ms);
                     m.Dir = side;
                     if ((s.X - edge) * side > 24 * DrinkScale)
                     {
@@ -4172,6 +4172,12 @@ namespace CaterpillarOverlay
             double ease = Math.Min(1.0, 0.35 * d);
             m.Y += (y - m.Y) * ease;
             m.Rot += (tilt - m.Rot) * ease;
+        }
+
+        // The last shove sends things over the edge; the caterpillar itself stops with its whole body on the screen
+        private double StayInView(double x, double ms)
+        {
+            return Clamp(x, 42 * ms, _screenW - 42 * ms);
         }
 
         private static void SetDrinkPhase(DrinkScene s, DrinkPhase phase, bool engaged)
