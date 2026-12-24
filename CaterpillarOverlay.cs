@@ -147,6 +147,10 @@ namespace CaterpillarOverlay
         public Platform Ground;     // the taskbar, or null for the bottom of the screen
         public double GroundY;
         public double T;
+        public bool Napping;        // the drinker dozed off where it stands and will carry on from there
+        public double BreakT;       // time left before the drinker comes back from a break
+        public int Breaks;          // breaks taken to visit the cursor
+        public bool Tripped;        // a clumsy drinker only falls off the ramp once
         public double MoveSpd;      // how fast the drinker is walking, for its legs
     }
 
@@ -3807,7 +3811,7 @@ namespace CaterpillarOverlay
         private double GetFleeJumpBoost(Monster m)
         {
             if (!_mouseActive || !m.Has(TraitFlags.FleesMouse)) return 1.0;
-            double fleeRadius = m.Has(TraitFlags.CursorBuddy) ? 110.0 : 140.0;
+            double fleeRadius = FleeRadius(m);
             double dist = Hypot(m.X - _mouseX, (m.Y - 22 * m.SizeScale) - _mouseY);
             return 1.0 + 0.55 * (GetFleeBoost(dist, fleeRadius) - 1.0);
         }
@@ -4369,7 +4373,7 @@ namespace CaterpillarOverlay
                 Monster m = _monsterList[i];
                 if (m.State == "drag") continue;
                 double score = Hypot(m.X - s.X, m.Y - s.Y);
-                if (m.State == "eat" || m.State == "sleep" || m.State == "cry") score += 800;   // busy ones only if they must
+                if (m.State == "eat" || m.State == "sleep" || m.State == "cry") score += 3000;   // busy ones only if they must
                 if (score < bestScore) { bestScore = score; best = m; }
             }
             return best;
@@ -4430,20 +4434,36 @@ namespace CaterpillarOverlay
             double rampH = StrawTipY - SipMouthY * ms / DrinkScale;
             s.RampH = s.RampOut ? s.RampH + (rampH - s.RampH) * Math.Min(1.0, 0.1 * d) : rampH;
 
-            if (m.State != "drink" && !TryStartDrinking(s, m)) return;
+            if (m.State != "drink" && !TryStartDrinking(s, m, d)) return;
+            if (TraitInterrupts(s, m, d)) return;
             UpdateDrinker(s, m, ms, d);
         }
 
-        // Brings the drinker down to the ground and takes over from its normal behaviour once it is there
-        private bool TryStartDrinking(DrinkScene s, Monster m)
+        // Brings the drinker (back) to the drink once it is free, and takes over from its normal behaviour there.
+        // The scene itself remembers how far things got, so it carries on from where it stopped.
+        private bool TryStartDrinking(DrinkScene s, Monster m, double d)
         {
+            bool shy = m.Has(TraitFlags.FleesMouse);
+            if (s.Napping)
+            {
+                if (m.State == "sleep" && !(shy && CursorDistance(m) < FleeRadius(m))) return false;
+                s.Napping = false;
+                if (m.State == "sleep" || m.State == "idle" || m.State == "walk")
+                {
+                    m.State = "drink";      // woke up where it was
+                    return true;
+                }
+            }
+
             s.Engaged = false;
-            if (m.State == "drag" || m.State == "jump" || m.State == "cry") return false;
+            if (m.State == "drag" || m.State == "jump" || m.State == "cry" || m.State == "sleep") return false;
+            if (shy && m.FearT > 0) return false;
+            if (s.BreakT > 0) { s.BreakT -= d; return false; }
 
             ReleaseFromFood(m);
             if (Math.Abs(m.Y - s.GroundY) > 110)
             {
-                LaunchJump(m, s.Ground ?? MakeFloorPlatform(), m.X, s.GroundY, false);
+                LaunchJump(m, s.Ground ?? MakeFloorPlatform(), m.X, s.GroundY, m.Has(TraitFlags.Bouncy));
                 return false;
             }
             m.State = "drink";
@@ -4456,11 +4476,74 @@ namespace CaterpillarOverlay
             return true;
         }
 
+        private static double FleeRadius(Monster m) { return m.Has(TraitFlags.CursorBuddy) ? 110.0 : 140.0; }
+
+        private double CursorDistance(Monster m)
+        {
+            return _mouseActive ? Hypot(m.X - _mouseX, (m.Y - 22 * m.SizeScale) - _mouseY) : 1e9;
+        }
+
+        // A drinking caterpillar is still itself: shy ones bolt from the cursor, sleepy ones doze off, clumsy
+        // ones fall off the ramp and cursor lovers nip off for a visit. Returns true if it stopped what it was doing.
+        private bool TraitInterrupts(DrinkScene s, Monster m, double d)
+        {
+            if (s.Phase == DrinkPhase.Hop || m.X < ScreenPad || m.X > _screenW - ScreenPad) return false;
+
+            if (m.Has(TraitFlags.FleesMouse) && CursorDistance(m) < FleeRadius(m))
+            {
+                LeaveDrink(s, m, m.X + (m.X >= _mouseX ? 90 : -90));
+                m.FearT = 26;
+                m.Mood = "meh";
+                return true;
+            }
+
+            if (m.Has(TraitFlags.Sleepy) && m.SleepCd <= 0 && _rng.NextDouble() < 0.006 * d)
+            {
+                s.Napping = true;
+                StartNap(m);
+                return true;
+            }
+
+            if (m.Has(TraitFlags.Clumsy) && !s.Tripped && s.Phase == DrinkPhase.Climb && s.Engaged &&
+                RampHeightAt(s, m.X) > 0.6 * s.RampH && _rng.NextDouble() < 0.03 * d)
+            {
+                s.Tripped = true;
+                s.Engaged = false;
+                TripOffLedge(m);
+                return true;
+            }
+
+            if (m.Has(TraitFlags.CursorBuddy) && s.Phase == DrinkPhase.Sip && s.Breaks < 2 && _mouseActive &&
+                s.Level < 0.7 - 0.35 * s.Breaks && s.Level > 0 && CursorDistance(m) > 280)
+            {
+                s.Breaks++;
+                s.BreakT = 240;
+                LeaveDrink(s, m, m.X + (_mouseX >= m.X ? 60 : -60));
+                return true;
+            }
+            return false;
+        }
+
+        // Hands the drinker back to its normal behaviour, hopping down first if it is up on the ramp
+        private void LeaveDrink(DrinkScene s, Monster m, double x)
+        {
+            s.Engaged = false;
+            m.Rot = 0;
+            if (s.GroundY - m.Y > 6)
+            {
+                LaunchJump(m, s.Ground ?? MakeFloorPlatform(), x, s.GroundY, false);
+                return;
+            }
+            m.State = "walk";
+            m.Timer = 45;
+            m.Plat = s.Ground;
+        }
+
         private void UpdateDrinker(DrinkScene s, Monster m, double ms, double d)
         {
             int side = s.Side;
             double edge = side > 0 ? _screenW : 0;
-            double pace = Math.Max(0.75, GetWalkMultiplier(m, true));
+            double pace = GetWalkMultiplier(m, true);
             double pushSpd = 1.35 * pace;
             double behindRamp = side * (RampLen * DrinkScale + 20 * ms);   // from the ramp face to a caterpillar pushing it
             double tilt = 0;
@@ -4507,7 +4590,7 @@ namespace CaterpillarOverlay
                         break;
                     }
                     onRamp = true;
-                    if (WalkDrinker(s, m, s.X + side * (StrawTipX * DrinkScale + SipMouthX * ms), 0.7 * pace, d))
+                    if (WalkDrinker(s, m, s.X + side * (StrawTipX * DrinkScale + SipMouthX * ms), (m.Has(TraitFlags.Climber) ? 1.2 : 0.7) * pace, d))
                         SetDrinkPhase(s, DrinkPhase.Sip, true);
                     break;
 
@@ -4523,8 +4606,15 @@ namespace CaterpillarOverlay
                         m.Sy = 1.0 + 0.03 * Math.Sin(0.2 * _tickCount);
                         break;
                     }
-                    s.T += d;                                  // a moment to enjoy it
-                    if (s.T > 45)
+                    s.T += d;                                  // a moment to enjoy it, or to cry that it is gone
+                    bool upset = m.Has(TraitFlags.Crybaby);
+                    if (upset)
+                    {
+                        m.Mood = "sad";
+                        m.TearCd -= d;
+                        if (m.TearCd <= 0) SpawnTear(m);
+                    }
+                    if (s.T > (upset ? 130 : 45))
                     {
                         m.Sy = 1.16;
                         SetDrinkPhase(s, DrinkPhase.Hop, true);
@@ -4533,16 +4623,19 @@ namespace CaterpillarOverlay
 
                 case DrinkPhase.Hop:
                     if (!s.Engaged) { SetDrinkPhase(s, DrinkPhase.PushRampAway, false); break; }
-                    s.T += d / 48.0;
+                    bool floaty = m.Has(TraitFlags.CloudHopper);
+                    s.T += d / (floaty ? 95.0 : m.Has(TraitFlags.Zoomy) ? 36.0 : m.Has(TraitFlags.Slow) ? 70.0 : 48.0);
                     double t = Math.Min(1.0, s.T);
                     double fromX = side * (StrawTipX * DrinkScale + SipMouthX * ms);
                     m.X = s.X + fromX + (-side * 76 - fromX) * t;
-                    m.Y = s.GroundY - s.RampH * DrinkScale * (1 - t) - 300 * t * (1 - t);
+                    m.Y = s.GroundY - s.RampH * DrinkScale * (1 - t) - (floaty ? 460 : 300) * t * (1 - t);
                     m.Rot = 0;
                     if (t >= 1.0)
                     {
                         m.Sy = 0.78;
                         SetDrinkPhase(s, DrinkPhase.PushRampAway, false);
+                        if (m.Has(TraitFlags.Bouncy))
+                            LaunchJump(m, s.Ground ?? MakeFloorPlatform(), m.X - side * 24, s.GroundY, true);
                     }
                     return;
 
@@ -4687,7 +4780,7 @@ namespace CaterpillarOverlay
             if (m.SparkleCd > 0) return;
 
             bool activeMove = (m.State == "jump" || m.State == "drag");
-            bool walking = (m.State == "walk");
+            bool walking = (m.State == "walk" || m.State == "drink");
             m.SparkleCd = activeMove ? 2.6 : (walking ? 5.2 : 13.0);
 
             int count = activeMove ? 2 : 1;
@@ -4742,7 +4835,7 @@ namespace CaterpillarOverlay
             double mdy = (m.Y - 22 * m.SizeScale) - _mouseY;
             double mdist = _mouseActive ? Hypot(mdx, mdy) : 1e9;
 
-            double fleeRadius = m.Has(TraitFlags.CursorBuddy) ? 110.0 : 140.0;
+            double fleeRadius = FleeRadius(m);
             double followMinDist = m.Has(TraitFlags.FleesMouse) ? 200.0 : 95.0;
 
             if (m.Has(TraitFlags.FleesMouse) && m.State != "drag")
@@ -5398,20 +5491,7 @@ namespace CaterpillarOverlay
                 m.TearCd -= d;
                 if (m.TearCd <= 0)
                 {
-                    m.TearCd = m.Has(TraitFlags.Crybaby) ? (2.5 + _rng.Next(3)) : (5 + _rng.Next(5));
-                    double sc = m.SizeScale;
-                    double tx = m.X + (m.Dir == -1 ? -30 : 30) * sc + (10 * _rng.NextDouble() - 5);
-                    _particles.Add(new Particle
-                    {
-                        Kind = 0,
-                        X = tx,
-                        Y = m.Y - 33 * sc,
-                        Gy = m.Y - 1,
-                        Vx = (m.Dir == -1 ? -1 : 1) * (0.7 + 1.3 * _rng.NextDouble()) + (_rng.NextDouble() - 0.5),
-                        Vy = -1.3 - 1.4 * _rng.NextDouble(),
-                        Life = 45,
-                        MaxLife = 45
-                    });
+                    SpawnTear(m);
                 }
                 if (m.Timer <= 0)
                 {
@@ -5426,6 +5506,24 @@ namespace CaterpillarOverlay
             }
 
             AnimateLegs(m, d, moveSpd);
+        }
+
+        private void SpawnTear(Monster m)
+        {
+            m.TearCd = m.Has(TraitFlags.Crybaby) ? (2.5 + _rng.Next(3)) : (5 + _rng.Next(5));
+            double sc = m.SizeScale;
+            double tx = m.X + (m.Dir == -1 ? -30 : 30) * sc + (10 * _rng.NextDouble() - 5);
+            _particles.Add(new Particle
+            {
+                Kind = 0,
+                X = tx,
+                Y = m.Y - 33 * sc,
+                Gy = m.Y - 1,
+                Vx = (m.Dir == -1 ? -1 : 1) * (0.7 + 1.3 * _rng.NextDouble()) + (_rng.NextDouble() - 0.5),
+                Vy = -1.3 - 1.4 * _rng.NextDouble(),
+                Life = 45,
+                MaxLife = 45
+            });
         }
 
         private static void AnimateLegs(Monster m, double d, double moveSpd)
